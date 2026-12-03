@@ -16,7 +16,7 @@ import uuid
 sys.path.append(os.path.join(os.path.dirname(__file__), '..', 'app'))
 
 from pdf_converter import pdf_to_markdown
-from document_processor import get_retriever, index_documents, list_documents, delete_document, has_documents, clear_vectorstore_cache
+from document_processor import expand_to_parents, parents_text, get_retriever, index_documents, list_documents, delete_document, has_documents, clear_vectorstore_cache
 from qa_workflow import build_graph as build_qa_graph
 import chat_manager
 import context_manager
@@ -945,7 +945,7 @@ async def get_upload_status(upload_id: str):
 @app.post("/chats/{chat_id}/qa/chat")
 async def qa_chat(chat_id: str, message: ChatMessage):
     """Process Q&A chat message"""
-    chroma_db_path, _ = resolve_chat_paths(chat_id)
+    chroma_db_path, files_path = resolve_chat_paths(chat_id)
     try:
         print(f"\n=== QA CHAT REQUEST START ===")
         print(f"Question: {redact(message.content)}")
@@ -963,7 +963,7 @@ async def qa_chat(chat_id: str, message: ChatMessage):
         print("Building QA graph and retriever...")
         retriever_start = time.time()
         retriever = get_retriever(chroma_db_path, top_k=3)
-        app_graph = build_qa_graph(retriever)
+        app_graph = build_qa_graph(retriever, files_path)
         retriever_time = time.time() - retriever_start
         print(f"QA graph built in {retriever_time:.3f}s")
 
@@ -1026,7 +1026,7 @@ def sse(event: dict) -> str:
     return f"data: {json.dumps(event)}\n\n"
 
 
-def classic_events(chat_id: str, question: str, history, chroma_db_path: str):
+def classic_events(chat_id: str, question: str, history, chroma_db_path: str, files_path: str = ""):
     """
     The classic pipeline as a stream of event dicts: retrieve, relevance-gate
     each chunk, then generate. Used when the agent is switched off or the
@@ -1049,7 +1049,8 @@ def classic_events(chat_id: str, question: str, history, chroma_db_path: str):
         docs = filter_relevant_documents(question, docs, get_relevance_checker())
         print(f"Relevance check: {len(docs)} chunk(s) kept")
 
-    documents_text = "".join(doc.page_content for doc in docs)
+    # The matched chunks are what get cited; the model reads the larger section around each one
+    documents_text = parents_text(expand_to_parents(docs, files_path)) if files_path else "".join(doc.page_content for doc in docs)
 
     from llm_prompts import get_generator
     response_content = ""
@@ -1086,7 +1087,7 @@ def classic_events(chat_id: str, question: str, history, chroma_db_path: str):
 @app.post("/chats/{chat_id}/qa/chat/stream")
 async def qa_chat_stream(chat_id: str, message: ChatMessage):
     """Process a chat message, streaming the response as server-sent events"""
-    chroma_db_path, _ = resolve_chat_paths(chat_id)
+    chroma_db_path, files_path = resolve_chat_paths(chat_id)
     config = chat_manager.get_config(chat_id)
     use_agent = config["agent_enabled"]
     if not use_agent and not has_documents(chroma_db_path):
@@ -1125,7 +1126,7 @@ async def qa_chat_stream(chat_id: str, message: ChatMessage):
                     if not fell_back:
                         return
                     yield out({"type": "notice", "message": "this model can't use tools, so Athena answered in classic mode."})
-                for event in classic_events(chat_id, message.content, history, chroma_db_path):
+                for event in classic_events(chat_id, message.content, history, chroma_db_path, files_path):
                     yield out(event)
             except Exception as e:
                 print(f"ERROR in chat stream: {redact(str(e))}")

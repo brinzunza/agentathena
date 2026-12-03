@@ -33,7 +33,7 @@ import approvals
 import chat_manager
 import context_manager
 import file_changes
-from document_processor import get_retriever, has_documents, list_documents
+from document_processor import expand_to_parents, get_retriever, has_documents, list_documents
 
 MAX_TOOL_OUTPUT_CHARS = 6000
 # Uploaded documents up to this size (all of them together) can be handed to
@@ -593,18 +593,23 @@ class ToolBox:
         """Search the user's own uploaded documents (their files). Use this FIRST for any question about facts, policies, numbers or content that could be in their documents. Returns the most relevant excerpts."""
         if not self.has_documents:
             return "no documents have been uploaded to this chat yet"
-        docs = get_retriever(self.chroma_db_path, top_k=4).invoke(query)
-        if not docs:
+        children = get_retriever(self.chroma_db_path, top_k=4).invoke(query)
+        if not children:
             return "no matching excerpts found"
-        lines = []
-        for i, doc in enumerate(docs, 1):
-            key = (doc.metadata.get("file_name"), doc.metadata.get("start_index"))
+        # What matched is the small chunk, so that is what gets cited and highlighted. What the model reads is the
+        # larger section around it, so it knows where the passage comes from (see document_processor).
+        for child in children:
+            key = (child.metadata.get("file_name"), child.metadata.get("start_index"))
             if key not in self._seen_chunks:
                 self._seen_chunks.add(key)
-                self.retrieved_docs.append(doc)
-            name = os.path.basename(doc.metadata.get("file_name", "unknown"))
-            name = name[:-3] if name.endswith(".md") else name
-            lines.append(f"[{i}] from \"{name}\":\n{_clip(doc.page_content, MAX_CHUNK_CHARS)}")
+                self.retrieved_docs.append(child)
+        lines = []
+        for i, found in enumerate(expand_to_parents(children, self.files_path), 1):
+            if found.expanded:
+                where = f"characters {found.start}-{found.end} of {found.total}"
+                lines.append(f'[{i}] from "{found.name}" ({where}; the match is inside this section):\n{found.text}')
+            else:
+                lines.append(f'[{i}] from "{found.name}":\n{_clip(found.text, MAX_CHUNK_CHARS)}')
         return "\n\n".join(lines)
 
     def read_document(self, name: str, offset: int = 0) -> str:

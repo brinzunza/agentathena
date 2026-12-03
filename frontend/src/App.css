@@ -858,6 +858,42 @@ button { -webkit-tap-highlight-color: transparent; }
   box-shadow: 0 0 0 1px var(--blue-line);
 }
 
+/* The whole section the model read around the matched passage: a quiet tint, with the passage marked on top of it */
+.viewer-section {
+  background: var(--green-wash);
+}
+
+.viewer-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 16px;
+  padding: 0 30px 12px;
+  font-size: 10.5px;
+  letter-spacing: 0.04em;
+  color: var(--ink-3);
+}
+
+.viewer-legend span {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.viewer-legend span::before {
+  content: '';
+  width: 14px;
+  height: 10px;
+}
+
+.viewer-legend-section::before {
+  background: var(--green-wash);
+}
+
+.viewer-legend-chunk::before {
+  background: var(--blue-wash);
+  box-shadow: 0 0 0 1px var(--blue-line);
+}
+
 /* --------------------------------------------------------------- forms */
 
 .new-chat-form {
@@ -3588,4 +3624,283 @@ button { -webkit-tap-highlight-color: transparent; }
 @media (max-width: 520px) {
   .build-sign { gap: 12px; padding-inline: 14px; }
   .file-row { padding-inline: 10px; }
+}
+
+/* ----------------------------------------------------------- info panel */
+
+/* The panel is the right-hand part of the same paper card as the chat: one surface, one shadow, one set of
+   colours, with a hairline between the two. (Beside the card instead, on the dark page, the card looked like a
+   sheet floating between two bars.) */
+.main > .main-view { flex: 1 1 0; min-width: 0; width: auto; }
+
+.info-panel {
+  width: 300px;
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 30px;
+  padding: 34px 26px 26px 26px;
+  overflow-y: auto;
+  border-left: 1px solid var(--line);
+  scrollbar-width: none;
+  animation: fade-up var(--t-slow) var(--ease) both;
+}
+
+.info-panel::-webkit-scrollbar { display: none; }
+
+.info-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.info-eyebrow,
+.info-label {
+  font-size: 9.5px;
+  font-weight: 500;
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+  color: var(--ink-3);
+}
+
+.info-label {
+  margin-bottom: 14px;
+}
+
+.info-label::after {
+  content: '';
+  display: block;
+  width: 100px;
+  height: 1px;
+  margin-top: 8px;
+  background: var(--line-strong);
+}
+
+.info-close {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: none;
+  background: none;
+  color: var(--ink-3);
+  cursor: pointer;
+  transition: color var(--t-fast) var(--ease-soft);
+}
+
+.info-close:hover { color: var(--ink-1); }
+.info-close svg { width: 14px; height: 14px; }
+
+.info-title {
+  margin-top: -14px;
+  font-family: var(--font-serif);
+  font-size: 22px;
+  line-height: 1.25;
+  color: var(--ink-1);
+  overflow-wrap: anywhere;
+}
+
+.info-facts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+  margin-top: -20px;
+  font-size: 11.5px;
+  color: var(--ink-3);
+}
+
+.info-section {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 10px;
+}
+
+.info-section > * { max-width: 100%; }
+
+.info-quiet {
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--ink-3);
+}
+
+.info-error { color: var(--red); }
+
+.info-big {
+  font-size: 26px;
+  line-height: 1.1;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink-1);
+}
+
+.info-big span {
+  font-size: 11.5px;
+  color: var(--ink-3);
+}
+
+.info-docs {
+  list-style: none;
+  width: 100%;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.info-docs li {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 7px 0;
+  border-bottom: 1px solid var(--line);
+  font-size: 12.5px;
+  color: var(--ink-1);
+}
+
+.info-doc-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.info-doc-chunks {
+  flex-shrink: 0;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--ink-3);
+}
+
+.info-link {
+  padding: 0;
+  border: none;
+  background: none;
+  font-family: inherit;
+  font-size: 10.5px;
+  font-weight: 500;
+  letter-spacing: 0.08em;
+  text-align: left;
+  color: var(--blue);
+  cursor: pointer;
+  text-decoration: underline;
+  text-decoration-color: var(--blue-line);
+  text-underline-offset: 4px;
+  transition: color var(--t-fast) var(--ease-soft);
+}
+
+.info-link:hover { color: var(--blue-strong); }
+
+/* The context window: how much of the budget is used, and which exchanges make it */
+.info-meter {
+  width: 100%;
+  height: 3px;
+  background: var(--line);
+}
+
+.info-meter-fill {
+  height: 100%;
+  background: var(--ink-1);
+  transition: width 600ms var(--ease), background var(--t-med) var(--ease-soft);
+}
+
+.info-meter-fill.full { background: var(--red); }
+
+.info-meter-row {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink-2);
+}
+
+.info-cells {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  width: 100%;
+}
+
+.info-cell {
+  width: 8px;
+  height: 16px;
+  background: var(--ink-1);
+}
+
+.info-cell.left {
+  background: none;
+  box-shadow: inset 0 0 0 1px var(--line-strong);
+}
+
+.info-cells-more {
+  margin-right: 2px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--ink-3);
+}
+
+.info-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+  font-size: 10.5px;
+  color: var(--ink-3);
+}
+
+.info-legend span {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.info-legend span::before {
+  content: '';
+  width: 8px;
+  height: 10px;
+}
+
+.info-legend-sent::before { background: var(--ink-1); }
+.info-legend-left::before { box-shadow: inset 0 0 0 1px var(--line-strong); }
+
+.info-list {
+  width: 100%;
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.info-list > div {
+  display: flex;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 6px 0;
+  border-bottom: 1px solid var(--line);
+  font-size: 12px;
+}
+
+.info-list dt { flex-shrink: 0; color: var(--ink-3); }
+
+.info-list dd {
+  margin: 0;
+  text-align: right;
+  color: var(--ink-1);
+  overflow-wrap: anywhere;
+}
+
+.info-branch {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+}
+
+/* Not enough room beside the chat: the panel gives way, and the chat fills the card again */
+@media (max-width: 1180px) {
+  .info-panel { display: none; }
 }

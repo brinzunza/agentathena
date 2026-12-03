@@ -2,6 +2,8 @@ import os
 import glob
 import threading
 import time
+from collections import OrderedDict
+from dataclasses import dataclass
 from datetime import datetime
 from typing import List
 
@@ -9,7 +11,7 @@ import chromadb
 from langchain_chroma import Chroma
 from langchain_core.embeddings import Embeddings
 from langchain_community.document_loaders import TextLoader
-from langchain_text_splitters import RecursiveCharacterTextSplitter
+from langchain_text_splitters import Language, RecursiveCharacterTextSplitter
 from langchain_nomic.embeddings import NomicEmbeddings
 from llm_config import get_llm
 
@@ -208,6 +210,169 @@ def get_retriever(chroma_db_path: str = "chroma_db", top_k: int = 3):
 
     vectorstore = _get_vectorstore(chroma_db_path)
     return vectorstore.as_retriever(search_kwargs={"k": top_k})
+
+
+# --- Small-to-big retrieval ---------------------------------------------------------------------------
+#
+# Chunks are small (about 1200 characters) so the match is precise: a question about one clause finds that
+# clause, not a whole chapter. But a small chunk read alone loses where it came from: which section, what
+# came just before. So the search runs over the small chunks ("children"), and each hit is then widened to the
+# larger piece of the same document it sits in ("parent") before the model reads it.
+#
+# A parent is not stored. It is worked out from the document's own Markdown file (kept in the chat's files
+# folder) by splitting it into sections of about PARENT_CHUNK_SIZE characters, preferring heading and paragraph
+# boundaries. A child already records where it starts in that file (`start_index`), which is all that links
+# it to its parent. Doing it at query time means chats indexed before this existed get it too, with nothing
+# re-embedded, and the index itself is unchanged.
+
+PARENT_CHUNK_SIZE = 3000        # target size of a section, in characters
+PARENT_MAX_CHARS = 4000         # the most one result is widened to (a section plus a child that overhangs it)
+PARENT_TOTAL_CHARS = 9000       # the most all results together are widened to, so the model's prompt stays bounded
+
+_SPANS_CACHE_LIMIT = 32
+_spans_cache: "OrderedDict[tuple, list]" = OrderedDict()
+_spans_lock = threading.Lock()
+
+
+@dataclass
+class ParentContext:
+    """One piece of context for the model: a parent section, and the matched chunks that led to it."""
+    name: str                   # document name, without .md
+    text: str
+    start: int                  # where `text` starts and ends in the document, in characters
+    end: int
+    total: int                  # length of the whole document (0 when it could not be read)
+    children: list              # the retrieved chunks inside this piece, best match first
+    expanded: bool = True       # False: the document couldn't be read, so `text` is just the matched chunk
+
+
+def _split_into_sections(text: str) -> List[tuple]:
+    """(start, end) of each section of a Markdown text, in order, without overlap."""
+    splitter = RecursiveCharacterTextSplitter.from_language(
+        Language.MARKDOWN, chunk_size=PARENT_CHUNK_SIZE, chunk_overlap=0, add_start_index=True,
+    )
+    return [(d.metadata["start_index"], d.metadata["start_index"] + len(d.page_content))
+            for d in splitter.create_documents([text])]
+
+
+def _sections_of(path: str, text: str) -> List[tuple]:
+    """A document's sections, remembered until the file changes (splitting a long document takes a moment)."""
+    try:
+        stat = os.stat(path)
+        key = (path, stat.st_mtime_ns, stat.st_size)
+    except OSError:
+        return _split_into_sections(text)
+    with _spans_lock:
+        if key in _spans_cache:
+            _spans_cache.move_to_end(key)
+            return _spans_cache[key]
+    sections = _split_into_sections(text)
+    with _spans_lock:
+        _spans_cache[key] = sections
+        while len(_spans_cache) > _SPANS_CACHE_LIMIT:
+            _spans_cache.popitem(last=False)
+    return sections
+
+
+def _read_markdown(path: str):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return f.read()
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
+def _display_name(file_name: str) -> str:
+    name = os.path.basename(file_name or "") or "unknown"
+    return name[:-3] if name.endswith(".md") else name
+
+
+def _span_of_chunk(doc, text: str):
+    """Where a retrieved chunk sits in the document, or None if the file no longer matches what was indexed."""
+    start, length = doc.metadata.get("start_index"), doc.metadata.get("chunk_length")
+    if not isinstance(start, int) or not isinstance(length, int) or length <= 0 or start < 0 or start + length > len(text):
+        return None
+    # The stored chunk is "summary\nchunk text". If the file at these offsets isn't that chunk, it has changed.
+    return (start, start + length) if doc.page_content.endswith(text[start:start + length]) else None
+
+
+def _window(section: tuple, spans: List[tuple], limit: int) -> tuple:
+    """
+    The part of the document to show for a section: all of it plus any matched chunk that hangs over its edge,
+    or, when that is more than `limit`, `limit` characters centred on the best match.
+    """
+    lo = min([section[0]] + [s for s, _ in spans])
+    hi = max([section[1]] + [e for _, e in spans])
+    if hi - lo <= limit:
+        return lo, hi
+    first_start, first_end = spans[0]
+    start = (first_start + first_end) // 2 - limit // 2
+    start = max(lo, min(start, hi - limit))
+    return start, start + limit
+
+
+def expand_to_parents(children: list, files_path: str, parent_max_chars: int = PARENT_MAX_CHARS,
+                      total_chars: int = PARENT_TOTAL_CHARS) -> List[ParentContext]:
+    """
+    Widen retrieved chunks to the sections they sit in.
+
+    Results come back in the order of the best chunk in each. Chunks that share a section become one result, so
+    the model never reads the same passage twice. A chunk whose document can't be read, or has changed since it
+    was indexed, comes back as itself (`expanded=False`): widening is a bonus, never a reason to lose a hit.
+    """
+    texts: dict = {}
+    groups: "OrderedDict[tuple, dict]" = OrderedDict()
+    for child in children:
+        name = _display_name(child.metadata.get("file_name"))
+        path = os.path.join(files_path, os.path.basename(child.metadata.get("file_name") or "") or "?")
+        if path not in texts:
+            texts[path] = _read_markdown(path)
+        text = texts[path]
+        span = _span_of_chunk(child, text) if text is not None else None
+        if span is None:
+            groups[("alone", len(groups))] = {"name": name, "children": [child], "spans": [], "path": path}
+            continue
+        sections = _sections_of(path, text)
+        middle = (span[0] + span[1]) // 2
+        index = max((i for i, (s, _) in enumerate(sections) if s <= middle), default=0)
+        key = (path, index)
+        if key in groups:
+            groups[key]["children"].append(child)
+            groups[key]["spans"].append(span)
+        else:
+            groups[key] = {"name": name, "children": [child], "spans": [span], "path": path, "section": sections[index]}
+
+    results: List[ParentContext] = []
+    remaining = total_chars
+    for group in groups.values():
+        children_here = group["children"]
+        text = texts[group["path"]]
+        total = len(text) if text is not None else 0
+        if group["spans"]:
+            limit = min(parent_max_chars, remaining)
+            first_length = group["spans"][0][1] - group["spans"][0][0]
+            if limit >= first_length:
+                start, end = _window(group["section"], group["spans"], limit)
+                results.append(ParentContext(group["name"], text[start:end], start, end, total, children_here))
+                remaining -= end - start
+                # Remembered on each chunk, so a citation can show the whole section the model read as well as the match
+                for child in children_here:
+                    child.metadata["parent_start"], child.metadata["parent_end"] = start, end
+                continue
+        # Not widened: no readable document, or no room left for even the matched chunk
+        own = children_here[0].page_content
+        results.append(ParentContext(group["name"], own, 0, 0, total, children_here, expanded=False))
+        remaining -= min(len(own), 1500)
+    return results
+
+
+def parents_text(contexts: List[ParentContext]) -> str:
+    """The widened results as one block of text for a prompt, each labelled with the document and where in it."""
+    blocks = []
+    for ctx in contexts:
+        label = f'From "{ctx.name}"' + (f" (characters {ctx.start}-{ctx.end} of {ctx.total})" if ctx.expanded else "")
+        blocks.append(f"{label}:\n{ctx.text}")
+    return "\n\n".join(blocks)
 
 
 def index_documents(

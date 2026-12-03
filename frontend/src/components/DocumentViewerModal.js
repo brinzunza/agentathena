@@ -2,8 +2,9 @@ import React, { useEffect, useRef, useState } from 'react';
 import axios from 'axios';
 import { API_BASE } from '../App';
 import { CloseIcon } from './Icons';
+import { highlightParts } from '../sourceHighlight';
 
-function DocumentViewerModal({ chatId, name, startIndex, length, onClose }) {
+function DocumentViewerModal({ chatId, name, startIndex, length, parentStart, parentEnd, onClose }) {
   const [content, setContent] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
@@ -42,10 +43,8 @@ function DocumentViewerModal({ chatId, name, startIndex, length, onClose }) {
     return () => document.removeEventListener('keydown', handleKeyDown);
   }, [onClose]);
 
-  const hasHighlight = typeof startIndex === 'number' && typeof length === 'number' && length > 0;
-  const before = hasHighlight && content ? content.slice(0, startIndex) : content;
-  const highlighted = hasHighlight && content ? content.slice(startIndex, startIndex + length) : '';
-  const after = hasHighlight && content ? content.slice(startIndex + length) : '';
+  // The chunk that matched, and (when the model read more around it) the whole section it came from
+  const parts = content != null ? highlightParts(content, startIndex, length, parentStart, parentEnd) : null;
 
   return (
     <div className="modal-backdrop" onClick={onClose}>
@@ -57,16 +56,33 @@ function DocumentViewerModal({ chatId, name, startIndex, length, onClose }) {
           </button>
         </div>
 
+        {!loading && !error && parts && parts.hasSection && (
+          <div className="viewer-legend">
+            <span className="viewer-legend-section">section the answer was read from</span>
+            <span className="viewer-legend-chunk">passage that matched</span>
+          </div>
+        )}
+
         <div className="viewer-body">
           {loading && <div className="modal-empty">loading...</div>}
           {!loading && error && <div className="modal-empty modal-error">{error}</div>}
           {!loading && !error && content != null && (
             <pre className="viewer-content">
-              {before}
-              {hasHighlight && (
-                <mark ref={highlightRef}>{highlighted}</mark>
-              )}
-              {after}
+              {parts ? (
+                <>
+                  {parts.before}
+                  {parts.hasSection ? (
+                    <span className="viewer-section">
+                      {parts.lead}
+                      <mark ref={highlightRef}>{parts.chunk}</mark>
+                      {parts.trail}
+                    </span>
+                  ) : (
+                    <mark ref={highlightRef}>{parts.chunk}</mark>
+                  )}
+                  {parts.after}
+                </>
+              ) : content}
             </pre>
           )}
         </div>

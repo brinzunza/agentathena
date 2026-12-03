@@ -8,6 +8,7 @@ import MessageList from './components/MessageList';
 import ChatInput from './components/ChatInput';
 import Terminal from './components/Terminal';
 import { readTerminalOpen, saveTerminalOpen } from './terminal';
+import { readPanelOpen, savePanelOpen } from './chatInfo';
 import { applyStepResult, settleStep } from './steps';
 import { needsTitle, watchForTitle } from './titles';
 import { openModal, closeModal, afterSearchShortcut } from './modals';
@@ -20,6 +21,7 @@ import ContextModal from './components/ContextModal';
 import SearchModal from './components/SearchModal';
 import AgentModal from './components/AgentModal';
 import MergeModal from './components/MergeModal';
+import ChatInfoPanel from './components/ChatInfoPanel';
 import InfoPage from './components/InfoPage';
 import SetupPage from './components/SetupPage';
 import { UploadCloudIcon } from './components/Icons';
@@ -87,6 +89,7 @@ function App() {
   const viewingSource = modal?.name === 'source' ? modal.payload : null;
   const [searchFocus, setSearchFocus] = useState(null);   // {chatId, index}: a message to scroll to once its chat is showing
   const [showTerminal, setShowTerminal] = useState(readTerminalOpen);
+  const [showInfoPanel, setShowInfoPanel] = useState(readPanelOpen);
   const [chatConfig, setChatConfig] = useState(null);
   const [contextUsageByChat, setContextUsageByChat] = useState({});
   const [unfinishedByChat, setUnfinishedByChat] = useState({});
@@ -274,6 +277,7 @@ function App() {
   }, []);
 
   useEffect(() => { saveTerminalOpen(showTerminal); }, [showTerminal]);
+  useEffect(() => { savePanelOpen(showInfoPanel); }, [showInfoPanel]);
 
   const handleCreateChat = async (name, copyFrom) => {
     const response = await axios.post(`${API_BASE}/chats`, { name: name || '', copy_from: copyFrom || null });
@@ -1144,6 +1148,8 @@ function App() {
           onOpenAgent={() => open('agent')}
           terminalOpen={showTerminal}
           onToggleTerminal={() => setShowTerminal((open) => !open)}
+          infoPanelOpen={showInfoPanel}
+          onToggleInfoPanel={() => setShowInfoPanel((open) => !open)}
           onOpenApiKey={() => open('apiKey')}
           apiKeyStatus={apiKeyStatus}
           view={view}
@@ -1216,6 +1222,8 @@ function App() {
             name={viewingSource.name}
             startIndex={viewingSource.start_index}
             length={viewingSource.length}
+            parentStart={viewingSource.parent_start}
+            parentEnd={viewingSource.parent_end}
             onClose={() => close('source')}
           />
         )}
@@ -1235,6 +1243,23 @@ function App() {
               renderChatView()
             )}
           </div>
+
+          {showInfoPanel && view === 'chat' && activeChat && (
+            <ChatInfoPanel
+              chat={activeChat}
+              chats={chats}
+              messages={messages}
+              documentsKey={`${dbStatus.exists}:${dbStatus.file_count}`}
+              contextUsage={contextUsageByChat[activeChatId]}
+              config={chatConfig}
+              model={apiKeyStatus ? `${apiKeyStatus.provider} · ${apiKeyStatus.model}` : ''}
+              onOpenLibrary={() => open('library')}
+              onOpenContext={() => open('context')}
+              onOpenAgent={() => open('agent')}
+              onSwitchChat={switchChat}
+              onClose={() => setShowInfoPanel(false)}
+            />
+          )}
         </div>
       </div>
     </div>
