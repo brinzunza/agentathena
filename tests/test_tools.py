@@ -251,11 +251,12 @@ def test_memory_tools_are_offered_only_when_allowed(chat_id, monkeypatch):
     assert not memory & names(box, include_context_tools=False)
 
 
-def test_only_ask_mode_needs_approval_and_only_for_code(chat_id, monkeypatch):
-    assert make_box(chat_id, monkeypatch, permission_mode="ask").needs_approval("run_python")
-    assert not make_box(chat_id, monkeypatch, permission_mode="ask").needs_approval("calculator")
-    assert not make_box(chat_id, monkeypatch, permission_mode="bypass").needs_approval("run_python")
-    assert not make_box(chat_id, monkeypatch, permission_mode="safe").needs_approval("run_python")
+def test_only_ask_mode_asks_about_ordinary_code(chat_id, monkeypatch):
+    code = {"code": "print(1)"}
+    assert make_box(chat_id, monkeypatch, permission_mode="ask").permission_prompt("run_python", code) == ("code", "print(1)")
+    assert make_box(chat_id, monkeypatch, permission_mode="ask").permission_prompt("calculator", {}) is None
+    assert make_box(chat_id, monkeypatch, permission_mode="bypass").permission_prompt("run_python", code) is None
+    assert make_box(chat_id, monkeypatch, permission_mode="safe").permission_prompt("run_python", code) is None
 
 
 def test_read_document_matches_names_loosely(chat_id, monkeypatch):
@@ -337,7 +338,7 @@ def test_search_reports_the_last_error_when_every_engine_fails(monkeypatch):
 def test_the_search_tool_formats_results_and_tells_the_model_to_retry_on_failure(chat_id, monkeypatch):
     box = make_box(chat_id, monkeypatch)
     fake_ddgs(monkeypatch, {"auto": HIT, "duckduckgo": HIT, "yahoo": HIT, "bing": HIT})
-    monkeypatch.setattr(tools, "fetch_page", lambda url: "error: the page had no readable text")
+    monkeypatch.setattr(tools, "fetch_page", lambda url, limit=None: "error: the page had no readable text")
     assert box.web_search("q") == "Golden Boot\nhttps://example.test/gb\nTop scorers..."
 
     fake_ddgs(monkeypatch, {name: Exception("No results found.") for name in tools.SEARCH_BACKENDS})
@@ -352,7 +353,7 @@ def three_hits():
 def test_web_search_includes_text_from_the_top_pages(chat_id, monkeypatch):
     box = make_box(chat_id, monkeypatch)
     fake_ddgs(monkeypatch, {name: three_hits() for name in tools.SEARCH_BACKENDS})
-    monkeypatch.setattr(tools, "fetch_page", lambda url: f"1. Mbappe 10 goals (from {url})\n" + "filler " * 1000)
+    monkeypatch.setattr(tools, "fetch_page", lambda url, limit=None: f"1. Mbappe 10 goals (from {url})\n" + "filler " * 1000)
     result = box.web_search("top scorers")
     assert "snippet 1" in result and "snippet 5" in result
     assert "--- text from the top pages ---" in result
@@ -365,7 +366,7 @@ def test_web_search_includes_text_from_the_top_pages(chat_id, monkeypatch):
 def test_unreadable_pages_are_skipped_in_favour_of_the_next_result(monkeypatch):
     pages = {"https://example.test/1": "error: the page had no readable text",
              "https://example.test/2": "good page two", "https://example.test/3": "good page three"}
-    monkeypatch.setattr(tools, "fetch_page", lambda url: pages[url])
+    monkeypatch.setattr(tools, "fetch_page", lambda url, limit=None: pages[url])
     assert tools.read_top_pages(three_hits()) == [
         ("https://example.test/2", "good page two"), ("https://example.test/3", "good page three")]
 

@@ -5,6 +5,7 @@ from typing import List, Tuple, TypedDict
 
 from langgraph.graph import END, START, StateGraph
 from llm_prompts import (
+    chain_args,
     get_answer_grader,
     get_generator,
     get_hallucination_grader,
@@ -105,7 +106,8 @@ def get_sources_metadata(documents) -> List[dict]:
         documents: List of document objects with metadata
 
     Returns:
-        List of {name, start_index, length} dicts, one per chunk
+        List of {name, start_index, length} dicts, one per chunk, plus parent_start and parent_end when the model
+        read the larger section around it
     """
     if not documents:
         return []
@@ -116,20 +118,29 @@ def get_sources_metadata(documents) -> List[dict]:
         name = os.path.basename(file_path)
         if name.endswith('.md'):
             name = name[:-3]
-        sources.append({
+        source = {
             'name': name,
             'start_index': doc.metadata.get('start_index', 0),
             'length': doc.metadata.get('chunk_length', 0),
-        })
+        }
+        # The larger section the model was given around the chunk (see document_processor.expand_to_parents),
+        # so the viewer can show it too. Absent when the chunk was read alone.
+        if isinstance(doc.metadata.get('parent_start'), int) and isinstance(doc.metadata.get('parent_end'), int):
+            source['parent_start'] = doc.metadata['parent_start']
+            source['parent_end'] = doc.metadata['parent_end']
+        sources.append(source)
     return sources
 
 
-def build_graph(retriever):
+def build_graph(retriever, files_path=None, config=None):
     """
     Build and compile the QA workflow graph.
 
     Args:
         retriever: Document retriever instance
+        config: the chat's settings, for the model's parameters
+        files_path: the chat's folder of Markdown documents. When given, the model reads the section
+            around each matched chunk instead of the chunk alone (small-to-big, see document_processor)
 
     Returns:
         Compiled workflow graph
@@ -137,11 +148,12 @@ def build_graph(retriever):
     # Built once per graph (build_graph is called fresh for every request),
     # so each request picks up whichever provider is currently configured
     # instead of freezing whatever was active at process startup.
-    generator = get_generator()
-    hallucination_grader = get_hallucination_grader()
-    answer_grader = get_answer_grader()
-    question_rewriter = get_question_rewriter()
-    relevance_checker = get_relevance_checker()
+    chain = chain_args(config)
+    generator = get_generator(**chain)
+    hallucination_grader = get_hallucination_grader(**chain)
+    answer_grader = get_answer_grader(**chain)
+    question_rewriter = get_question_rewriter(**chain)
+    relevance_checker = get_relevance_checker(**chain)
 
     def retrieve(state):
         """Retrieve relevant documents for the question."""
@@ -174,7 +186,11 @@ def build_graph(retriever):
         documents = filter_relevant_documents(state["question"], state["documents"], relevance_checker)
         print(f"Relevance check: {len(documents)}/{len(state['documents'])} chunks kept")
 
-        documents_text = "".join(doc.page_content for doc in documents)
+        if files_path:
+            from retrieval import context_text
+            documents_text = context_text(documents, files_path, config, getattr(retriever, "chroma_db_path", None))
+        else:
+            documents_text = "".join(doc.page_content for doc in documents)
 
         llm_start = time.time()
 

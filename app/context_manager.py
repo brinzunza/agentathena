@@ -13,7 +13,7 @@ from datetime import datetime
 from typing import List, Optional, Tuple
 
 import chat_manager
-from llm_prompts import get_context_compactor, get_topic_matcher, parse_topic_match
+from llm_prompts import chain_args, get_context_compactor, get_topic_matcher, parse_topic_match
 
 # A long past answer would crowd the retrieved documents out of a small
 # local model's context window, so each past answer is clipped to this many
@@ -197,7 +197,7 @@ def trim_to_messages(entries: List[dict], kept: List[dict], removed: List[dict])
     return [e for e in entries if e["kind"] != "turn" or e["question"] not in removed_questions]
 
 
-def summarize_branch(branch_name: str, messages: List[dict], focus: str = "") -> str:
+def summarize_branch(branch_name: str, messages: List[dict], focus: str = "", config=None) -> str:
     """
     Summarize the exchanges in `messages` (a branch's messages since it was
     made) for adding to the chat it came from.
@@ -215,7 +215,7 @@ def summarize_branch(branch_name: str, messages: List[dict], focus: str = "") ->
             question = None
     if not pieces:
         raise ValueError(f"Nothing in the branch “{branch_name}” to summarize yet")
-    summary_text = _fold_into_summary(pieces, focus.strip())
+    summary_text = _fold_into_summary(pieces, focus.strip(), config)
     if not summary_text:
         raise ValueError("The model returned an empty summary")
     return summary_text
@@ -267,9 +267,9 @@ def clear(chat_id: str) -> None:
     chat_manager.update_context(chat_id, lambda entries: [])
 
 
-def _fold_into_summary(pieces: List[str], focus: str = "") -> str:
+def _fold_into_summary(pieces: List[str], focus: str = "", config=None) -> str:
     """Summarize transcript pieces, batching so no single call is too large."""
-    compactor = get_context_compactor()
+    compactor = get_context_compactor(**chain_args(config))
     focus_note = (f"Give extra attention to: {focus}. Still keep the other facts, questions and conclusions, "
                   "just more briefly.\n\n" if focus else "")
     running = ""
@@ -313,7 +313,7 @@ def compact(chat_id: str, focus: str = "") -> dict:
     if not entries:
         return {"before": 0, "after": 0}
 
-    summary_text = _fold_into_summary([_render_entry(entry) for entry in entries], focus.strip())
+    summary_text = _fold_into_summary([_render_entry(entry) for entry in entries], focus.strip(), chat_manager.get_config(chat_id))
     if not summary_text:
         raise ValueError("The model returned an empty summary")
 
@@ -346,7 +346,7 @@ def compact_overflow(chat_id: str) -> dict:
         return {"folded": 0}
 
     pieces = ([f"Earlier summary: {summary['text']}"] if summary else []) + [_render_entry(e) for e in dropped]
-    summary_text = _fold_into_summary(pieces)
+    summary_text = _fold_into_summary(pieces, config=chat_manager.get_config(chat_id))
     if not summary_text:
         raise ValueError("The model returned an empty summary")
 
@@ -399,7 +399,7 @@ def _split_blocks(text: str) -> List[str]:
 NARROWED_PREFIX = "Context narrowed to:"
 
 
-def _topic_checker(topic: str):
+def _topic_checker(topic: str, config=None):
     """
     A function telling whether a piece of context is about `topic`.
 
@@ -409,7 +409,7 @@ def _topic_checker(topic: str):
     left to the model's yes/no, which catches paraphrase ("my dog" for
     "pets").
     """
-    matcher = get_topic_matcher()
+    matcher = get_topic_matcher(**chain_args(config))
     needle = topic.strip().lower()
 
     def about_topic(text: str) -> bool:
@@ -441,7 +441,7 @@ def keep_only(chat_id: str, topic: str) -> dict:
     if not entries:
         return {"before": 0, "after": 0, "kept": 0}
 
-    about_topic = _topic_checker(topic)
+    about_topic = _topic_checker(topic, chat_manager.get_config(chat_id))
 
     kept_turn_ids = set()
     kept_blocks: List[str] = []
@@ -493,7 +493,7 @@ def forget(chat_id: str, topic: str) -> dict:
     if not entries:
         return {"before": 0, "after": 0, "removed": 0}
 
-    about_topic = _topic_checker(topic)
+    about_topic = _topic_checker(topic, chat_manager.get_config(chat_id))
 
     dropped_turn_ids = set()
     remaining_blocks: List[str] = []

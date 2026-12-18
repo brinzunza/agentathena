@@ -216,14 +216,47 @@ def set_ollama_model(name: str) -> None:
     _write_env_value("OLLAMA_MODEL", name)
 
 
-def get_llm(temperature: float = 0, streaming: bool = True, **kwargs) -> BaseChatModel:
+_FALLBACK_ENV = "LLM_FALLBACK"
+
+
+def fallback_provider() -> str | None:
+    """
+    The provider to answer with when the chosen one fails, or None. Off unless LLM_FALLBACK names one in
+    .env: switching providers sends the conversation and the documents' text to a different company's
+    servers (or, from a cloud provider, back to this machine), which is the user's decision to make.
+    It must differ from the active provider and be usable: a cloud provider needs its key.
+    """
+    chosen = (os.getenv(_FALLBACK_ENV) or "").strip().lower()
+    if chosen == get_active_provider():
+        return None
+    if chosen == "ollama" or (chosen in CLOUD_PROVIDERS and _key_for(chosen)):
+        return chosen
+    return None
+
+
+def provider_label(provider: str | None = None) -> str:
+    """How a provider is named to the user: 'OpenAI', 'Claude' or 'Ollama'."""
+    provider = provider or get_active_provider()
+    return CLOUD_PROVIDERS[provider]["label"] if provider in CLOUD_PROVIDERS else "Ollama"
+
+
+def get_llm(temperature: float = 0, streaming: bool = True, provider: str | None = None, model: str | None = None,
+            top_p: float | None = None, seed: int | None = None, stop: list | None = None,
+            max_tokens: int | None = None, **kwargs) -> BaseChatModel:
     """
     Get an LLM instance for the active provider (see get_active_provider).
 
     Args:
-        temperature: Model temperature (0-1, default 0). Not sent to Claude,
+        temperature: Model temperature (0-2, default 0). Not sent to Claude,
             whose current models don't accept it.
         streaming: Whether to enable streaming responses (default True)
+        provider: Answer with this provider instead of the active one (used for the fallback)
+        model: Use this model name instead of the provider's configured one
+        top_p: Nucleus sampling, when below 1. Not sent to Claude.
+        seed: Fix the sampling seed. OpenAI and Ollama only.
+        stop: Stop sequences. OpenAI and Ollama only.
+        max_tokens: A reply-length cap chosen by the user. Sent to every provider; without it
+            OpenAI uses its own default and the others use num_predict.
         **kwargs: Additional model-specific parameters. num_predict is the
             output-token cap (Ollama's name; Claude's max_tokens); num_ctx is
             Ollama-only and ignored elsewhere.
@@ -231,25 +264,35 @@ def get_llm(temperature: float = 0, streaming: bool = True, **kwargs) -> BaseCha
     Returns:
         Initialized LLM instance (ChatOpenAI, ChatAnthropic or ChatOllama)
     """
-    provider = get_active_provider()
+    provider = provider or get_active_provider()
+    sampling = {}
+    if top_p is not None and top_p < 1:
+        sampling["top_p"] = top_p
 
     if provider == "openai":
         from langchain_openai import ChatOpenAI
 
         info = CLOUD_PROVIDERS["openai"]
-        model_name = os.getenv(info["model_env"], info["default_model"])
+        model_name = model or os.getenv(info["model_env"], info["default_model"])
 
         print(f"🌐 Using OpenAI API with model: {model_name}")
 
         # Filter out Ollama-specific parameters that OpenAI doesn't support
         openai_kwargs = {k: v for k, v in kwargs.items()
                         if k not in ['num_predict', 'num_ctx']}
+        if seed is not None:
+            openai_kwargs["seed"] = seed
+        if stop:
+            openai_kwargs["stop"] = list(stop)
+        if max_tokens:
+            openai_kwargs["max_tokens"] = max_tokens
 
         return ChatOpenAI(
             model=model_name,
             temperature=temperature,
             streaming=streaming,
             api_key=_key_for("openai"),
+            **sampling,
             **openai_kwargs
         )
 
@@ -257,17 +300,17 @@ def get_llm(temperature: float = 0, streaming: bool = True, **kwargs) -> BaseCha
         from langchain_anthropic import ChatAnthropic
 
         info = CLOUD_PROVIDERS["anthropic"]
-        model_name = os.getenv(info["model_env"], info["default_model"])
+        model_name = model or os.getenv(info["model_env"], info["default_model"])
 
         print(f"🌐 Using Anthropic API with model: {model_name}")
 
         anthropic_kwargs = {k: v for k, v in kwargs.items()
                             if k not in ['num_predict', 'num_ctx']}
         # Claude requires an explicit output cap
-        anthropic_kwargs["max_tokens"] = kwargs.get("num_predict", 2000)
+        anthropic_kwargs["max_tokens"] = max_tokens or kwargs.get("num_predict", 2000)
 
-        # Newer Claude models reject a temperature parameter outright (400
-        # "temperature is deprecated for this model"), so it is never sent
+        # Newer Claude models reject temperature, top_p, seed and stop sequences outright (400 "... is deprecated for this
+        # model"), so none of them is ever sent
         return ChatAnthropic(
             model=model_name,
             streaming=streaming,
@@ -278,16 +321,22 @@ def get_llm(temperature: float = 0, streaming: bool = True, **kwargs) -> BaseCha
     # Local Ollama
     from langchain_ollama import ChatOllama
 
-    model_name = os.getenv("OLLAMA_MODEL", "llama3.2:latest")
+    model_name = model or os.getenv("OLLAMA_MODEL", "llama3.2:latest")
 
     print(f"🏠 Using local Ollama with model: {model_name}")
 
     # Map common kwargs to Ollama-specific parameters
-    ollama_kwargs = {}
+    ollama_kwargs = dict(sampling)
     if 'num_predict' in kwargs:
         ollama_kwargs['num_predict'] = kwargs['num_predict']
+    if max_tokens:
+        ollama_kwargs['num_predict'] = max_tokens
     if 'num_ctx' in kwargs:
         ollama_kwargs['num_ctx'] = kwargs['num_ctx']
+    if seed is not None:
+        ollama_kwargs["seed"] = seed
+    if stop:
+        ollama_kwargs["stop"] = list(stop)
 
     return ChatOllama(
         model=model_name,

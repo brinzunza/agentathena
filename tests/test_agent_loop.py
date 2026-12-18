@@ -3,7 +3,7 @@ import pytest
 
 import agent
 import agent_tools
-from fakes import ScriptedLLM, call, text
+from fakes import ScriptedLLM, call, retrieving, text
 
 
 @pytest.fixture(autouse=True)
@@ -18,7 +18,8 @@ def run(chat_id, monkeypatch, llm, question="what is 2+2?", history=(), **config
 
 
 def kinds(events):
-    return [event["type"] for event in events]
+    """The event types in order, leaving out the trace (which has its own tests in test_trace.py)"""
+    return [event["type"] for event in events if event["type"] != "trace"]
 
 
 def answer_of(events):
@@ -198,7 +199,7 @@ def test_bypass_runs_without_asking(chat_id, monkeypatch):
 
 def test_an_unanswered_request_counts_as_denied(chat_id, monkeypatch):
     ran = spy_on_python(monkeypatch)
-    monkeypatch.setattr(agent, "wait_for_permission", lambda request_id: False)
+    monkeypatch.setattr(agent, "wait_for_decision", lambda request_id: False)
     monkeypatch.setattr(agent, "_chat_llm", lambda: ScriptedLLM(call("run_python", CODE), text("done")))
     config = {**chat_manager.get_config(chat_id), "permission_mode": "ask"}
     events = list(agent.run_agent(chat_id, "run some python", [], config))
@@ -273,7 +274,7 @@ def test_sources_are_cited_when_documents_were_searched_and_the_answer_leans_on_
     doc = Document(page_content="45 days", metadata={"file_name": "x/policy.md", "start_index": 0, "chunk_length": 7})
     monkeypatch.setattr(agent_tools, "has_documents", lambda path: True)
     monkeypatch.setattr(agent_tools, "list_documents", lambda *a, **k: [{"name": "policy", "chunk_count": 1}])
-    monkeypatch.setattr(agent_tools, "get_retriever", lambda path, top_k: type("R", (), {"invoke": lambda self, q: [doc]})())
+    monkeypatch.setattr(agent_tools, "retrieve", retrieving([doc]))
 
     llm = ScriptedLLM(call("search_documents", {"query": "returns"}), text("You have **45 days**."))
     events = run(chat_id, monkeypatch, llm, question="how long do I have to return something?")

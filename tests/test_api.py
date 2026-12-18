@@ -21,17 +21,21 @@ def api_chat(client):
     return client.post("/chats", json={"name": "api test"}).json()["id"]
 
 
-def sse(response):
-    return [json.loads(line[6:]) for line in response.text.split("\n\n") if line.startswith("data: ")]
+def sse(response, keep_started=False):
+    events = [json.loads(line[6:]) for line in response.text.split("\n\n") if line.startswith("data: ")]
+    # The first event only tells the browser the server is saving the conversation (see test_turns.py)
+    return events if keep_started else [e for e in events if e["type"] != "started"]
 
 
 # --- config ---
 
 def test_config_defaults_roundtrip_and_validation(client, api_chat):
     defaults = client.get(f"/chats/{api_chat}/config").json()
-    assert defaults == {"context_enabled": True, "max_context_entries": 4, "max_context_tokens": 3000,
-                        "auto_compact": False, "agent_enabled": True, "permission_mode": "ask",
-                        "max_agent_steps": 8, "web_search_enabled": True}
+    # What existed before the tuning settings keeps its defaults
+    assert {k: defaults[k] for k in ("context_enabled", "max_context_entries", "max_context_tokens", "auto_compact",
+                                     "agent_enabled", "permission_mode", "max_agent_steps", "web_search_enabled")} == \
+        {"context_enabled": True, "max_context_entries": 4, "max_context_tokens": 3000, "auto_compact": False,
+         "agent_enabled": True, "permission_mode": "ask", "max_agent_steps": 8, "web_search_enabled": True}
 
     changed = {**defaults, "permission_mode": "bypass", "max_agent_steps": 3, "web_search_enabled": False}
     assert client.put(f"/chats/{api_chat}/config", json=changed).json() == changed
@@ -100,13 +104,13 @@ def test_fold_endpoint(client, api_chat, monkeypatch):
     client.put(f"/chats/{api_chat}/config", json={**config, "max_context_entries": 1})
     for i in range(3):
         context_manager.record_turn(api_chat, f"q{i}", "a")
-    monkeypatch.setattr(context_manager, "_fold_into_summary", lambda pieces, focus="": "FOLDED SUMMARY")
+    monkeypatch.setattr(context_manager, "_fold_into_summary", lambda pieces, focus="", config=None: "FOLDED SUMMARY")
     body = client.post(f"/chats/{api_chat}/context/fold").json()
     assert body["folded"] == 2 and body["usage"]["left_out"] == 0
     assert [e["kind"] for e in body["entries"]] == ["summary", "turn"]
     assert client.post(f"/chats/{api_chat}/context/fold").json()["folded"] == 0     # nothing left to fold
 
-    def fail(pieces, focus=""):
+    def fail(pieces, focus="", config=None):
         raise Exception("insufficient_quota")
     context_manager.record_turn(api_chat, "q9", "a")
     monkeypatch.setattr(context_manager, "_fold_into_summary", fail)

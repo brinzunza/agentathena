@@ -20,6 +20,8 @@ function Sidebar({
   onOpenAgent,
   terminalOpen,
   onToggleTerminal,
+  infoPanelOpen,
+  onToggleInfoPanel,
   onOpenApiKey,
   apiKeyStatus,
   view,
@@ -137,7 +139,7 @@ function Sidebar({
           <div className="sidebar-section">
             <div className="sidebar-label">session</div>
             <button onClick={onOpenAgent} className="nav-item">
-              agent
+              settings
             </button>
             <button
               onClick={onToggleTerminal}
@@ -146,6 +148,14 @@ function Sidebar({
               title="show what the agent is doing, live (ctrl + `)"
             >
               terminal
+            </button>
+            <button
+              onClick={onToggleInfoPanel}
+              className={`nav-item nav-item-details ${infoPanelOpen ? 'active' : ''}`}
+              aria-pressed={!!infoPanelOpen}
+              title="show or hide the panel with this chat's documents, context and settings"
+            >
+              details
             </button>
             <button onClick={onOpenContext} className="nav-item">
               {contextUsage?.enabled && contextUsage.total_exchanges > 0 && (

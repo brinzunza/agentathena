@@ -1,0 +1,23 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "athena-backend",
+      "runtimeExecutable": "bash",
+      "runtimeArgs": [
+        "-c",
+        "cd backend && exec python3 -m uvicorn main:app --host 127.0.0.1 --port 8000 --reload --reload-dir . --reload-dir ../app"
+      ],
+      "port": 8000
+    },
+    {
+      "name": "athena-frontend",
+      "runtimeExecutable": "bash",
+      "runtimeArgs": [
+        "-c",
+        "cd frontend && exec npm start"
+      ],
+      "port": 3000
+    }
+  ]
+}

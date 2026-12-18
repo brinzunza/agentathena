@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { ChevronRightIcon } from './Icons';
-import { statusLabel } from '../steps';
+import { statusLabel, permissionText, APPROVAL_NOTE } from '../steps';
+import { withoutCode } from '../codeBlocks';
 
 const TOOL_LABELS = {
   search_documents: 'searched documents',
@@ -11,6 +12,7 @@ const TOOL_LABELS = {
   calculator: 'calculated',
   current_datetime: 'checked the date',
   run_python: 'ran python',
+  save_code: 'saved a file',
   compact_context: 'compacted context',
   keep_only_context: 'narrowed context',
   remember: 'remembered',
@@ -25,7 +27,7 @@ function clip(text, limit) {
 function summarize(step) {
   const args = step.args || {};
   if (step.tool === 'run_python') return '';
-  const value = args.query ?? args.expression ?? args.url ?? args.name ?? args.topic ?? args.fact;
+  const value = args.query ?? args.expression ?? args.url ?? args.name ?? args.topic ?? args.fact ?? args.path;
   return value ? clip(value, 90) : '';
 }
 
@@ -33,19 +35,32 @@ function PermissionPrompt({ permission, onDecide }) {
   const decided = permission.state !== 'pending';
   return (
     <div className="permission-prompt">
-      <div className="permission-title">
-        {permission.state === 'pending' && 'athena wants to run this code on your computer'}
-        {permission.state === 'approved' && 'you allowed this code to run'}
-        {permission.state === 'denied' && 'you did not allow this code to run'}
-        {permission.state === 'expired' && 'this request expired'}
-      </div>
+      <div className="permission-title">{permissionText(permission)}</div>
       <pre className="step-code">{permission.code}</pre>
       {!decided && (
         <div className="permission-actions">
           <button type="button" className="error-action" onClick={() => onDecide(true)}>allow once</button>
+          {/* Risky code is always asked about, so offering to stop asking would promise something false */}
+          {permission.can_remember !== false && (
+            <button type="button" className="error-action" onClick={() => onDecide(true, 'chat')}>allow for this chat</button>
+          )}
           <button type="button" className="error-action" onClick={() => onDecide(false)}>don't allow</button>
         </div>
       )}
+    </div>
+  );
+}
+
+// The code a step ran is kept out of the way: one line saying how much, and a click to read it
+function StepCode({ code }) {
+  const [open, setOpen] = useState(false);
+  const lines = String(code).split('\n').length;
+  return (
+    <div className="step-code-fold">
+      <button type="button" className="step-code-toggle" onClick={() => setOpen(!open)} aria-expanded={open}>
+        {open ? 'hide code' : 'show code'} · python · {lines} {lines === 1 ? 'line' : 'lines'}
+      </button>
+      {open && <pre className="step-code">{code}</pre>}
     </div>
   );
 }
@@ -77,22 +92,25 @@ function AgentSteps({ steps, streaming, onDecide }) {
         <ol className="step-list">
           {steps.map((step) => (
             <li key={step.id} className={`step step-${step.status}`}>
-              {step.thought && <div className="step-thought">{clip(step.thought, 240)}</div>}
+              {step.thought && <div className="step-thought">{clip(withoutCode(step.thought), 240)}</div>}
               <div className="step-head">
                 <span className="step-tool">{TOOL_LABELS[step.tool] || step.tool}</span>
                 <span className="step-arg">{summarize(step)}</span>
                 <span className="step-status">{statusLabel(step.status)}</span>
               </div>
               {step.tool === 'run_python' && !step.permission && step.args?.code && (
-                <pre className="step-code">{step.args.code}</pre>
+                <StepCode code={step.args.code} />
               )}
               {step.permission && (
                 <PermissionPrompt
                   permission={step.permission}
-                  onDecide={(approve) => onDecide(step.id, step.permission.id, approve)}
+                  onDecide={(approve, scope) => (scope
+                    ? onDecide(step.id, step.permission.id, approve, scope)
+                    : onDecide(step.id, step.permission.id, approve))}
                 />
               )}
               {step.result && <div className="step-result">{clip(step.result, 400)}</div>}
+              {APPROVAL_NOTE[step.approval] && <div className="step-approval">{APPROVAL_NOTE[step.approval]}</div>}
             </li>
           ))}
         </ol>
