@@ -7,6 +7,7 @@ from datetime import datetime
 from typing import List, Optional
 
 import chat_index
+import settings_schema
 from document_processor import list_documents
 
 CHATS_ROOT = "chats"
@@ -291,6 +292,9 @@ def create_chat(name: str, copy_from: Optional[str] = None, in_progress_upload_c
             shutil.copytree(src_chroma_db, os.path.join(chat_dir, "chroma_db"))
         if os.path.exists(src_files):
             shutil.copytree(src_files, os.path.join(chat_dir, "files"))
+        src_index = os.path.join(_chat_dir(copy_from), "index.json")          # how the documents were indexed (index_state.py)
+        if os.path.exists(src_index):
+            shutil.copy2(src_index, os.path.join(chat_dir, "index.json"))
 
     os.makedirs(os.path.join(chat_dir, "files"), exist_ok=True)
 
@@ -310,6 +314,8 @@ def create_chat(name: str, copy_from: Optional[str] = None, in_progress_upload_c
         meta["building"] = True
     with open(_meta_path(chat_id), "w", encoding="utf-8") as f:
         json.dump(meta, f)
+    if has_saved_defaults():
+        save_config(chat_id, get_default_settings())      # starts from the user's own defaults
 
     chroma_db_path, files_path = get_chat_paths(chat_id)
     meta["document_count"] = len(list_documents(chroma_db_path, files_path))
@@ -456,25 +462,8 @@ def delete_chat(chat_id: str) -> bool:
 # Compacting or narrowing the context folds entries into a single summary
 # entry, so there is at most one, and it's always first.
 
-DEFAULT_CONFIG = {
-    "context_enabled": True,
-    "max_context_entries": 4,
-    # What is sent is capped by both: the most recent exchanges, up to this
-    # many tokens (estimated), whichever runs out first.
-    "max_context_tokens": 3000,
-    # Fold exchanges that fall out of the window into the summary instead of
-    # dropping them.
-    "auto_compact": False,
-    # Agent: lets the model decide which tools to use per message. When off
-    # (or when the model can't call tools) the classic retrieve -> generate
-    # pipeline answers instead.
-    "agent_enabled": True,
-    # safe: the agent can't run code. ask: each run needs the user's OK.
-    # bypass: code runs without asking.
-    "permission_mode": "ask",
-    "max_agent_steps": 8,
-    "web_search_enabled": True,
-}
+# Every setting and its default are described in settings_schema.py; this is the same thing as a plain dict
+DEFAULT_CONFIG = settings_schema.defaults()
 
 PERMISSION_MODES = ("safe", "ask", "bypass")
 
@@ -530,32 +519,78 @@ def update_context(chat_id: str, updater) -> List[dict]:
         return new_entries
 
 
+def _defaults_path() -> str:
+    return os.path.join(CHATS_ROOT, "_defaults.json")
+
+
+def _read_json_object(path: str) -> dict:
+    """A JSON file's object, or {} when it's missing, unreadable or not an object (a bad file must not break a turn)."""
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def get_default_settings() -> dict:
+    """The settings a new chat starts with: what the user saved as their defaults, else the app's."""
+    return settings_schema.sanitize(_read_json_object(_defaults_path()))
+
+
+def has_saved_defaults() -> bool:
+    return os.path.exists(_defaults_path())
+
+
+def save_default_settings(config: dict) -> dict:
+    """Remember `config` as what new chats start with. Chats that already exist keep what they have."""
+    clean = settings_schema.sanitize(config)
+    os.makedirs(CHATS_ROOT, exist_ok=True)
+    _write_json_atomic(_defaults_path(), clean)
+    return clean
+
+
+def clear_default_settings() -> dict:
+    """Go back to the app's own defaults for new chats."""
+    try:
+        os.remove(_defaults_path())
+    except FileNotFoundError:
+        pass
+    return settings_schema.defaults()
+
+
 def get_config(chat_id: str) -> dict:
     """
-    Load a chat's configuration, with defaults filled in for anything unset.
+    Load a chat's configuration, with defaults filled in for anything unset and anything unusable
+    replaced or clamped (see settings_schema.sanitize).
 
     Raises:
         ValueError: if the chat doesn't exist
     """
     if not chat_exists(chat_id):
         raise ValueError(f"Chat not found: {chat_id}")
-    config = dict(DEFAULT_CONFIG)
-    path = _config_path(chat_id)
-    if os.path.exists(path):
-        with open(path, "r", encoding="utf-8") as f:
-            config.update(json.load(f))
-    return config
+    return settings_schema.sanitize(_read_json_object(_config_path(chat_id)))
 
 
 def save_config(chat_id: str, config: dict) -> dict:
     """
-    Persist a chat's configuration. Only known keys are kept.
+    Persist a chat's configuration. Only known settings are kept.
 
     Raises:
         ValueError: if the chat doesn't exist
     """
     if not chat_exists(chat_id):
         raise ValueError(f"Chat not found: {chat_id}")
-    merged = {key: config.get(key, default) for key, default in DEFAULT_CONFIG.items()}
+    merged = settings_schema.sanitize(config)
     _write_json_atomic(_config_path(chat_id), merged)
     return merged
+
+
+def reset_config(chat_id: str, keys: Optional[List[str]] = None) -> dict:
+    """Put a chat's settings (all of them, or just `keys`) back to the defaults for new chats."""
+    current = get_config(chat_id)
+    base = get_default_settings() if has_saved_defaults() else settings_schema.defaults()
+    for key in (keys if keys is not None else list(base)):
+        if key in base:
+            current[key] = base[key]
+    return save_config(chat_id, current)

@@ -1,9 +1,9 @@
-from fastapi import FastAPI, HTTPException, UploadFile, File, BackgroundTasks, Request, Query
+from fastapi import FastAPI, HTTPException, UploadFile, File, BackgroundTasks, Request, Query, Body
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from starlette.background import BackgroundTask
 from pydantic import BaseModel, Field
-from typing import List, Optional, Dict, Literal
+from typing import Any, List, Optional, Dict, Literal
 import os
 import shutil
 import time
@@ -16,9 +16,12 @@ import uuid
 sys.path.append(os.path.join(os.path.dirname(__file__), '..', 'app'))
 
 from pdf_converter import pdf_to_markdown
-from document_processor import expand_to_parents, parents_text, get_retriever, index_documents, list_documents, delete_document, has_documents, clear_vectorstore_cache
+from retrieval import ConfiguredRetriever, context_text, preview as preview_retrieval
+from document_processor import index_documents, list_documents, delete_document, has_documents, clear_vectorstore_cache
 from qa_workflow import build_graph as build_qa_graph
 import chat_manager
+import index_state
+import settings_schema
 import context_manager
 import branches
 import agent_tools
@@ -28,7 +31,7 @@ import uploads
 import processing_status as pstatus
 import ollama_runner
 import titles
-from agent import run_agent
+from agent import preview_prompt, run_agent
 from turns import TurnRecorder, settle_interrupted_replies
 from redaction import redact
 import llm_config
@@ -67,16 +70,6 @@ class UndoTurnRequest(BaseModel):
 
 class CompactContextRequest(BaseModel):
     focus: str = ""
-
-class ChatConfig(BaseModel):
-    context_enabled: bool = True
-    max_context_entries: int = Field(default=4, ge=1, le=20)
-    max_context_tokens: int = Field(default=3000, ge=500, le=32000)
-    auto_compact: bool = False
-    agent_enabled: bool = True
-    permission_mode: Literal["safe", "ask", "bypass"] = "ask"
-    max_agent_steps: int = Field(default=8, ge=1, le=20)
-    web_search_enabled: bool = True
 
 class ChatResponse(BaseModel):
     content: str
@@ -204,6 +197,19 @@ def describe_llm_error(error: Exception) -> str:
     """Just the plain-language message from classify_llm_error"""
     return classify_llm_error(error)[1]
 
+def settings_of_job(upload_id: str) -> Dict[str, Any]:
+    """The chat settings a background job works under (the app's defaults for a job with no chat)"""
+    chat_id = upload_progress.get(upload_id, {}).get("chat_id")
+    try:
+        return chat_manager.get_config(chat_id) if chat_id else settings_schema.defaults()
+    except ValueError:
+        return settings_schema.defaults()
+
+def indexing_options(settings: Dict[str, Any]) -> Dict[str, Any]:
+    """index_documents' arguments for a chat's chunking settings"""
+    return {"chunk_size": settings["chunk_size"], "chunk_overlap": settings["chunk_overlap"],
+            "splitter": settings["chunk_splitter"], "summary_line": settings["chunk_summary_line"]}
+
 def process_documents_background(upload_id: str, file_paths: List[str], chroma_db_path: str, files_path: str):
     """Background task to process uploaded documents"""
     stage = pstatus.CONVERTING
@@ -258,7 +264,9 @@ def process_documents_background(upload_id: str, file_paths: List[str], chroma_d
 
         print("Building vector database...")
         db_start = time.time()
-        index_documents(files_path, chroma_db_path, progress_callback=indexing_progress)
+        settings = settings_of_job(upload_id)
+        index_documents(files_path, chroma_db_path, progress_callback=indexing_progress, **indexing_options(settings))
+        index_state.record(chroma_db_path, [os.path.basename(p).replace(".pdf", ".md") for p in file_paths], settings)
         db_time = time.time() - db_start
         print(f"Vector database updated in {db_time:.3f}s")
 
@@ -621,6 +629,39 @@ def forget_context(chat_id: str, request: KeepContextRequest):
         raise HTTPException(status_code=500, detail={"message": f"failed to remove from context: {message_text}", "code": code})
     return {**result, "entries": chat_manager.get_context(chat_id), "usage": context_manager.usage(chat_id)}
 
+# --- Settings: what every chat can be tuned by (see settings_schema.py) ---
+
+def _checked(values: Dict[str, Any], base: Dict[str, Any]) -> Dict[str, Any]:
+    """`values` laid over `base`, or a 422 naming each setting that is wrong"""
+    if not isinstance(values, dict):
+        raise HTTPException(status_code=422, detail=[{"field": "", "message": "expected an object of settings"}])
+    config, errors = settings_schema.validate(values, base)
+    if errors:
+        raise HTTPException(status_code=422, detail=errors)
+    return config
+
+@app.get("/settings/schema")
+def read_settings_schema():
+    """Every setting: its default, range, help text and what it depends on. The settings screen is drawn from this."""
+    return settings_schema.schema()
+
+@app.get("/settings/defaults")
+def read_default_settings():
+    """What a new chat starts with"""
+    return {"settings": chat_manager.get_default_settings(), "saved": chat_manager.has_saved_defaults(),
+            "builtin": settings_schema.defaults()}
+
+@app.put("/settings/defaults")
+def write_default_settings(values: Dict[str, Any] = Body(...)):
+    """Save settings as what new chats start with (chats that already exist keep theirs)"""
+    config = _checked(values, chat_manager.get_default_settings())
+    return {"settings": chat_manager.save_default_settings(config), "saved": True}
+
+@app.delete("/settings/defaults")
+def clear_default_settings():
+    """Go back to the app's own defaults for new chats"""
+    return {"settings": chat_manager.clear_default_settings(), "saved": False}
+
 @app.get("/chats/{chat_id}/config")
 def read_chat_config(chat_id: str):
     """A chat's configuration"""
@@ -628,12 +669,35 @@ def read_chat_config(chat_id: str):
     return chat_manager.get_config(chat_id)
 
 @app.put("/chats/{chat_id}/config")
-def write_chat_config(chat_id: str, config: ChatConfig):
-    """Update a chat's configuration"""
+def write_chat_config(chat_id: str, values: Dict[str, Any] = Body(...)):
+    """Change a chat's settings: send all of them or just the ones that change. A 422 lists each one that is wrong."""
     resolve_chat_paths(chat_id)
-    if config.permission_mode != chat_manager.get_config(chat_id)["permission_mode"]:
+    current = chat_manager.get_config(chat_id)
+    config = _checked(values, current)
+    if config["permission_mode"] != current["permission_mode"]:
         approvals.forget_chat(chat_id)       # "allow for this chat" belongs to the mode it was given in
-    return chat_manager.save_config(chat_id, config.dict())
+    return chat_manager.save_config(chat_id, config)
+
+@app.post("/chats/{chat_id}/config/reset")
+def reset_chat_config(chat_id: str, body: Dict[str, Any] = Body(default={})):
+    """Put settings back to the defaults for new chats: all of them, or just the `keys` given"""
+    resolve_chat_paths(chat_id)
+    keys = body.get("keys")
+    if keys is not None and (not isinstance(keys, list) or any(k not in settings_schema.FIELDS_BY_KEY for k in keys)):
+        raise HTTPException(status_code=422, detail=[{"field": "keys", "message": "must be a list of setting names"}])
+    before = chat_manager.get_config(chat_id)
+    config = chat_manager.reset_config(chat_id, keys)
+    if config["permission_mode"] != before["permission_mode"]:
+        approvals.forget_chat(chat_id)
+    return config
+
+@app.get("/chats/{chat_id}/config/export")
+def export_chat_config(chat_id: str):
+    """A chat's settings as a file that can be imported into another chat (PUT /chats/{id}/config)"""
+    resolve_chat_paths(chat_id)
+    config = chat_manager.get_config(chat_id)
+    return JSONResponse({"athena_settings": 1, "settings": config},
+                        headers={"Content-Disposition": 'attachment; filename="athena-settings.json"'})
 
 
 # --- Per-chat document database ---
@@ -655,9 +719,132 @@ async def reset_database(chat_id: str):
         if os.path.exists(files_path):
             shutil.rmtree(files_path)
         os.makedirs(files_path, exist_ok=True)
+        index_state.clear(chroma_db_path)
         return StatusResponse(status="success", message="database reset successfully")
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"failed to reset database: {str(e)}")
+
+# --- How the documents were indexed, and rebuilding them with other chunking (see index_state.py) ---
+
+def reindex_background(upload_id: str, chroma_db_path: str, files_path: str, settings: Dict[str, Any]):
+    """
+    Rebuild a chat's index from its stored Markdown files under its current chunking settings. The new index is built
+    beside the old one and swapped in only once it is complete, so a failure (or a closed laptop) leaves the old
+    index exactly as it was.
+    """
+    building, retired = chroma_db_path + ".new", chroma_db_path + ".old"
+    try:
+        print(f"\n=== REINDEX START (ID: {upload_id}) ===")
+        for leftover in (building, retired):
+            shutil.rmtree(leftover, ignore_errors=True)
+        total_files = upload_progress[upload_id]["total_files"]
+        upload_progress[upload_id].update({"status": pstatus.INDEXING, "progress": 5, "message": "rebuilding the index",
+                                           "current_file": None, "processed_files": total_files})
+
+        def progress(current_chunk, total_chunks, file_name):
+            upload_progress[upload_id].update({
+                "status": pstatus.INDEXING, "progress": 5 + (int((current_chunk / total_chunks) * 85) if total_chunks else 0),
+                "message": f"chunk {current_chunk}/{total_chunks}", "current_file": file_name})
+
+        index_documents(files_path, building, progress_callback=progress, **indexing_options(settings))
+        upload_progress[upload_id].update({"status": pstatus.CLEANUP, "progress": 95, "message": "switching to the new index"})
+        clear_vectorstore_cache()
+        if os.path.exists(chroma_db_path):
+            os.rename(chroma_db_path, retired)
+        os.rename(building, chroma_db_path)
+        clear_vectorstore_cache()
+        shutil.rmtree(retired, ignore_errors=True)
+        index_state.record(chroma_db_path, [f for f in os.listdir(files_path) if f.endswith(".md")], settings)
+        upload_progress[upload_id].update({"status": pstatus.COMPLETED, "progress": 100, "message": "the index was rebuilt",
+                                           "current_file": None})
+        pstatus.finish(upload_progress[upload_id])
+        print(f"=== REINDEX COMPLETE (ID: {upload_id}) ===\n")
+    except Exception as e:
+        print(f"ERROR rebuilding the index: {e}")
+        traceback.print_exc()
+        shutil.rmtree(building, ignore_errors=True)
+        if not os.path.exists(chroma_db_path) and os.path.exists(retired):
+            os.rename(retired, chroma_db_path)          # the swap itself failed half way: put the old one back
+            clear_vectorstore_cache()
+        upload_progress[upload_id].update({
+            "status": pstatus.ERROR,
+            "message": pstatus.failure_message(pstatus.INDEXING, e) + " (the old index is unchanged)",
+            "current_file": None})
+        pstatus.finish(upload_progress[upload_id])
+
+def index_report(chat_id: str) -> Dict[str, Any]:
+    chroma_db_path, files_path = resolve_chat_paths(chat_id)
+    documents = list_documents(chroma_db_path, files_path) if has_documents(chroma_db_path) else []
+    report = index_state.status(chroma_db_path, files_path, chat_manager.get_config(chat_id), [d["name"] for d in documents])
+    report["chunks"] = sum(d["chunk_count"] for d in documents)
+    report["rebuilding"] = chat_id in in_progress_upload_chat_ids()
+    return report
+
+@app.get("/chats/{chat_id}/index")
+def read_index(chat_id: str):
+    """How the chat's documents were chunked, whether that matches its settings, and what a rebuild would cost"""
+    return index_report(chat_id)
+
+@app.post("/chats/{chat_id}/index/rebuild")
+def rebuild_index(chat_id: str, background_tasks: BackgroundTasks):
+    """Re-chunk and re-embed every document under the chat's current chunking settings, in the background"""
+    chroma_db_path, files_path = resolve_chat_paths(chat_id)
+    if chat_id in in_progress_upload_chat_ids():
+        raise HTTPException(status_code=409, detail="documents are being processed for this chat. try again when that finishes.")
+    documents = list_documents(chroma_db_path, files_path) if has_documents(chroma_db_path) else []
+    if not documents:
+        raise HTTPException(status_code=400, detail="there are no documents to rebuild")
+    lost = [d["name"] for d in documents if not os.path.exists(os.path.join(files_path, f"{d['name']}.md"))]
+    if lost:
+        raise HTTPException(status_code=409, detail="the stored text of " + ", ".join(lost) + " is gone, so it can't be re-chunked. "
+                            "upload it again, or remove it.")
+    settings = chat_manager.get_config(chat_id)
+    upload_id = str(uuid.uuid4())
+    pstatus.prune(upload_progress)
+    upload_progress[upload_id] = {"chat_id": chat_id, "status": pstatus.INDEXING, "progress": 0, "message": "queued",
+                                  "current_file": None, "total_files": len(documents), "processed_files": 0}
+    background_tasks.add_task(reindex_background, upload_id, chroma_db_path, files_path, settings)
+    return UploadResponse(upload_id=upload_id, status="processing", message=f"rebuilding the index for {len(documents)} document(s)")
+
+@app.get("/chats/{chat_id}/prompt")
+def read_prompt(chat_id: str):
+    """The system prompt and tools the next reply starts from, under the chat's settings"""
+    resolve_chat_paths(chat_id)
+    return preview_prompt(chat_id, chat_manager.get_config(chat_id))
+
+
+class RetrievalPreviewRequest(BaseModel):
+    query: str
+    settings: Dict[str, Any] = {}           # settings to try, over the chat's own (not saved)
+    compare: bool = False                   # also run with the chat's saved settings, for a side-by-side
+
+
+@app.post("/chats/{chat_id}/retrieval/preview")
+def retrieval_preview(chat_id: str, request: RetrievalPreviewRequest):
+    """
+    Run a search with draft settings and show what the model would read, without answering anything.
+    The chat's settings are not changed. Searches that rewrite, expand or rerank use the model, as a reply would.
+    """
+    chroma_db_path, files_path = resolve_chat_paths(chat_id)
+    query = request.query.strip()
+    if not query:
+        raise HTTPException(status_code=422, detail=[{"field": "query", "message": "type something to search for"}])
+    if len(query) > 2000:
+        raise HTTPException(status_code=422, detail=[{"field": "query", "message": "that is longer than 2000 characters"}])
+    if not has_documents(chroma_db_path):
+        raise HTTPException(status_code=400, detail="there are no documents in this chat to search")
+    saved = chat_manager.get_config(chat_id)
+    draft = _checked(request.settings, saved)
+    try:
+        body = {"draft": preview_retrieval(chroma_db_path, files_path, query, draft)}
+        if request.compare:
+            body["saved"] = preview_retrieval(chroma_db_path, files_path, query, saved)
+    except Exception as e:
+        traceback.print_exc()
+        raise HTTPException(status_code=500, detail=f"the search failed: {describe_llm_error(e)}")
+    body["changed"] = [key for key in settings_schema.FIELDS_BY_KEY if draft.get(key) != saved.get(key)]
+    return body
+
 
 @app.get("/chats/{chat_id}/documents")
 async def get_documents(chat_id: str):
@@ -698,6 +885,7 @@ async def remove_document(chat_id: str, name: str):
         if not deleted:
             raise HTTPException(status_code=404, detail=f"document not found: {name}")
         os.makedirs(files_path, exist_ok=True)
+        index_state.forget(chroma_db_path, f"{name}.md")
         return StatusResponse(status="success", message=f"deleted {name}")
     except HTTPException:
         raise
@@ -962,8 +1150,9 @@ async def qa_chat(chat_id: str, message: ChatMessage):
         # Build QA graph with retriever
         print("Building QA graph and retriever...")
         retriever_start = time.time()
-        retriever = get_retriever(chroma_db_path, top_k=3)
-        app_graph = build_qa_graph(retriever, files_path)
+        config = chat_manager.get_config(chat_id)
+        retriever = ConfiguredRetriever(chroma_db_path, config)
+        app_graph = build_qa_graph(retriever, files_path, config)
         retriever_time = time.time() - retriever_start
         print(f"QA graph built in {retriever_time:.3f}s")
 
@@ -1033,9 +1222,10 @@ def classic_events(chat_id: str, question: str, history, chroma_db_path: str, fi
     model can't call tools. With no documents indexed it just chats.
     """
     start_time = time.time()
+    config = chat_manager.get_config(chat_id)
     docs = []
     if has_documents(chroma_db_path):
-        docs = get_retriever(chroma_db_path, top_k=3).invoke(question)
+        docs = ConfiguredRetriever(chroma_db_path, config).invoke(question)
         print(f"Retrieved {len(docs)} documents")
 
     # Relevance gate - retrieval always returns its top-k nearest neighbors
@@ -1044,17 +1234,17 @@ def classic_events(chat_id: str, question: str, history, chroma_db_path: str, fi
     # individually rather than all at once - see filter_relevant_documents -
     # and only the chunks that pass reach the generator and the sources.
     if docs:
-        from llm_prompts import get_relevance_checker
+        from llm_prompts import chain_args, get_relevance_checker
         from qa_workflow import filter_relevant_documents
-        docs = filter_relevant_documents(question, docs, get_relevance_checker())
+        docs = filter_relevant_documents(question, docs, get_relevance_checker(**chain_args(config)))
         print(f"Relevance check: {len(docs)} chunk(s) kept")
 
     # The matched chunks are what get cited; the model reads the larger section around each one
-    documents_text = parents_text(expand_to_parents(docs, files_path)) if files_path else "".join(doc.page_content for doc in docs)
+    documents_text = context_text(docs, files_path, config, chroma_db_path) if files_path else "".join(doc.page_content for doc in docs)
 
-    from llm_prompts import get_generator
+    from llm_prompts import chain_args, get_generator
     response_content = ""
-    for chunk in get_generator().stream({
+    for chunk in get_generator(**chain_args(config)).stream({
         "conversation_history": history,
         "document": documents_text,
         "question": question

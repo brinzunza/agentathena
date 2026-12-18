@@ -5,7 +5,7 @@ import time
 from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import datetime
-from typing import List
+from typing import List, Optional
 
 import chromadb
 from langchain_chroma import Chroma
@@ -246,27 +246,27 @@ class ParentContext:
     expanded: bool = True       # False: the document couldn't be read, so `text` is just the matched chunk
 
 
-def _split_into_sections(text: str) -> List[tuple]:
+def _split_into_sections(text: str, size: int = PARENT_CHUNK_SIZE) -> List[tuple]:
     """(start, end) of each section of a Markdown text, in order, without overlap."""
     splitter = RecursiveCharacterTextSplitter.from_language(
-        Language.MARKDOWN, chunk_size=PARENT_CHUNK_SIZE, chunk_overlap=0, add_start_index=True,
+        Language.MARKDOWN, chunk_size=size, chunk_overlap=0, add_start_index=True,
     )
     return [(d.metadata["start_index"], d.metadata["start_index"] + len(d.page_content))
             for d in splitter.create_documents([text])]
 
 
-def _sections_of(path: str, text: str) -> List[tuple]:
+def _sections_of(path: str, text: str, size: int = PARENT_CHUNK_SIZE) -> List[tuple]:
     """A document's sections, remembered until the file changes (splitting a long document takes a moment)."""
     try:
         stat = os.stat(path)
-        key = (path, stat.st_mtime_ns, stat.st_size)
+        key = (path, stat.st_mtime_ns, stat.st_size, size)
     except OSError:
-        return _split_into_sections(text)
+        return _split_into_sections(text, size)
     with _spans_lock:
         if key in _spans_cache:
             _spans_cache.move_to_end(key)
             return _spans_cache[key]
-    sections = _split_into_sections(text)
+    sections = _split_into_sections(text, size)
     with _spans_lock:
         _spans_cache[key] = sections
         while len(_spans_cache) > _SPANS_CACHE_LIMIT:
@@ -311,40 +311,61 @@ def _window(section: tuple, spans: List[tuple], limit: int) -> tuple:
     return start, start + limit
 
 
-def expand_to_parents(children: list, files_path: str, parent_max_chars: int = PARENT_MAX_CHARS,
-                      total_chars: int = PARENT_TOTAL_CHARS) -> List[ParentContext]:
-    """
-    Widen retrieved chunks to the sections they sit in.
+def _neighbor_region(span: tuple, spans: List[tuple], count: int) -> tuple:
+    """From `count` chunks before the chunk at `span` to `count` chunks after it (all of them in `spans`, in order)."""
+    index = next((i for i, (start, _) in enumerate(spans) if start == span[0]), None)
+    if index is None:
+        return span
+    return spans[max(0, index - count)][0], spans[min(len(spans) - 1, index + count)][1]
 
-    Results come back in the order of the best chunk in each. Chunks that share a section become one result, so
+
+def expand_to_parents(children: list, files_path: str, parent_max_chars: int = PARENT_MAX_CHARS,
+                      total_chars: int = PARENT_TOTAL_CHARS, parent_size: int = PARENT_CHUNK_SIZE,
+                      mode: str = "section", neighbors: int = 1, chunk_spans: Optional[dict] = None) -> List[ParentContext]:
+    """
+    Widen retrieved chunks to the text around them.
+
+    `mode` says how far: "section" (the default) is the section the chunk sits in, "neighbors" is `neighbors` chunks
+    either side of it (`chunk_spans` maps each file's name to the (start, end) of all its chunks, in order), and
+    "document" is the whole file, as far as `parent_max_chars` allows.
+
+    Results come back in the order of the best chunk in each. Chunks whose surroundings overlap become one result, so
     the model never reads the same passage twice. A chunk whose document can't be read, or has changed since it
     was indexed, comes back as itself (`expanded=False`): widening is a bonus, never a reason to lose a hit.
     """
     texts: dict = {}
-    groups: "OrderedDict[tuple, dict]" = OrderedDict()
+    groups: List[dict] = []         # in the order of the best chunk in each
     for child in children:
         name = _display_name(child.metadata.get("file_name"))
-        path = os.path.join(files_path, os.path.basename(child.metadata.get("file_name") or "") or "?")
+        base_name = os.path.basename(child.metadata.get("file_name") or "") or "?"
+        path = os.path.join(files_path, base_name)
         if path not in texts:
             texts[path] = _read_markdown(path)
         text = texts[path]
         span = _span_of_chunk(child, text) if text is not None else None
         if span is None:
-            groups[("alone", len(groups))] = {"name": name, "children": [child], "spans": [], "path": path}
+            groups.append({"name": name, "children": [child], "spans": [], "path": path})
             continue
-        sections = _sections_of(path, text)
-        middle = (span[0] + span[1]) // 2
-        index = max((i for i, (s, _) in enumerate(sections) if s <= middle), default=0)
-        key = (path, index)
-        if key in groups:
-            groups[key]["children"].append(child)
-            groups[key]["spans"].append(span)
+        if mode == "document":
+            region = (0, len(text))
+        elif mode == "neighbors" and chunk_spans and base_name in chunk_spans:
+            region = _neighbor_region(span, chunk_spans[base_name], neighbors)
         else:
-            groups[key] = {"name": name, "children": [child], "spans": [span], "path": path, "section": sections[index]}
+            sections = _sections_of(path, text, parent_size)
+            middle = (span[0] + span[1]) // 2
+            region = sections[max((i for i, (s, _) in enumerate(sections) if s <= middle), default=0)]
+        for group in groups:
+            if group["path"] == path and group["spans"] and region[0] < group["section"][1] and group["section"][0] < region[1]:
+                group["children"].append(child)
+                group["spans"].append(span)
+                group["section"] = (min(group["section"][0], region[0]), max(group["section"][1], region[1]))
+                break
+        else:
+            groups.append({"name": name, "children": [child], "spans": [span], "path": path, "section": region})
 
     results: List[ParentContext] = []
     remaining = total_chars
-    for group in groups.values():
+    for group in groups:
         children_here = group["children"]
         text = texts[group["path"]]
         total = len(text) if text is not None else 0
@@ -366,11 +387,11 @@ def expand_to_parents(children: list, files_path: str, parent_max_chars: int = P
     return results
 
 
-def parents_text(contexts: List[ParentContext]) -> str:
-    """The widened results as one block of text for a prompt, each labelled with the document and where in it."""
+def parents_text(contexts: List[ParentContext], location: bool = True) -> str:
+    """The widened results as one block of text for a prompt, each labelled with the document and, if `location`, where in it."""
     blocks = []
     for ctx in contexts:
-        label = f'From "{ctx.name}"' + (f" (characters {ctx.start}-{ctx.end} of {ctx.total})" if ctx.expanded else "")
+        label = f'From "{ctx.name}"' + (f" (characters {ctx.start}-{ctx.end} of {ctx.total})" if ctx.expanded and location else "")
         blocks.append(f"{label}:\n{ctx.text}")
     return "\n\n".join(blocks)
 
@@ -381,6 +402,8 @@ def index_documents(
     chunk_size: int = 1200,
     chunk_overlap: int = 200,
     progress_callback=None,
+    splitter: str = "recursive",
+    summary_line: bool = True,
 ):
     """
     Ensure every .md file in md_folder_path is embedded in the Chroma
@@ -397,6 +420,8 @@ def index_documents(
         chunk_overlap: Overlap between chunks in characters
         progress_callback: optional callable(current_chunk, total_chunks, file_name)
             invoked after each chunk is summarized, for progress reporting
+        splitter: "recursive" cuts at paragraphs, then sentences; "markdown" cuts at headings first
+        summary_line: put a model-written summary in front of each chunk (one model call per chunk)
     """
     print(f"\n--- INDEX_DOCUMENTS START ---")
     print(f"MD folder path: {md_folder_path}")
@@ -425,7 +450,7 @@ def index_documents(
         return
 
     print(f"Indexing {len(new_files)} new file(s): {[os.path.basename(f) for f in new_files]}")
-    texts = _process_markdown_files(new_files, chunk_size, chunk_overlap, progress_callback)
+    texts = _process_markdown_files(new_files, chunk_size, chunk_overlap, progress_callback, splitter, summary_line)
 
     if not texts:
         raise ValueError("No documents were successfully loaded")
@@ -437,7 +462,8 @@ def index_documents(
     print(f"--- INDEX_DOCUMENTS END ---\n")
 
 
-def _process_markdown_files(md_files: List[str], chunk_size: int, chunk_overlap: int, progress_callback=None) -> List:
+def _process_markdown_files(md_files: List[str], chunk_size: int, chunk_overlap: int, progress_callback=None,
+                            splitter: str = "recursive", summary_line: bool = True) -> List:
     """
     Load, chunk, and contextually summarize a set of markdown files.
 
@@ -483,11 +509,15 @@ def _process_markdown_files(md_files: List[str], chunk_size: int, chunk_overlap:
 
     print("Splitting documents into chunks...")
     split_start = time.time()
-    text_splitter = RecursiveCharacterTextSplitter(
-        chunk_size=chunk_size,
-        chunk_overlap=chunk_overlap,
-        add_start_index=True
-    )
+    if splitter == "markdown":
+        text_splitter = RecursiveCharacterTextSplitter.from_language(
+            Language.MARKDOWN, chunk_size=chunk_size, chunk_overlap=chunk_overlap, add_start_index=True)
+    else:
+        text_splitter = RecursiveCharacterTextSplitter(
+            chunk_size=chunk_size,
+            chunk_overlap=chunk_overlap,
+            add_start_index=True
+        )
     texts = text_splitter.split_documents(all_documents)
     split_time = time.time() - split_start
     print(f"Document splitting completed in {split_time:.3f}s ({len(texts)} chunks created)")
@@ -506,7 +536,7 @@ def _process_markdown_files(md_files: List[str], chunk_size: int, chunk_overlap:
             chunk.page_content,
             surrounding_text,
             chunk.metadata['source_file']
-        )
+        ) if summary_line else ""
         chunk_time = time.time() - chunk_start
 
         original_size = len(chunk.page_content)
@@ -520,7 +550,8 @@ def _process_markdown_files(md_files: List[str], chunk_size: int, chunk_overlap:
             'chunk_length': original_size,
         }
 
-        chunk.page_content = f"{summary}\n{chunk.page_content}"
+        if summary_line:
+            chunk.page_content = f"{summary}\n{chunk.page_content}"
         enhanced_size = len(chunk.page_content)
         print(f"  - Summary generated in {chunk_time:.3f}s (size: {original_size} → {enhanced_size} chars)")
 

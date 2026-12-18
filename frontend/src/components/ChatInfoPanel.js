@@ -2,8 +2,10 @@ import React, { useEffect, useState } from 'react';
 import axios from 'axios';
 import { API_BASE } from '../App';
 import { CloseIcon } from './Icons';
+import { loadSchema } from '../settingsApi';
+import { changedSummary } from '../settings';
 import {
-  branchFacts, contextCells, contextSummary, documentTotals, exchangeCount, formatCreated, permissionLabel, toolsOn,
+  branchFacts, contextCells, contextSummary, documentTotals, exchangeCount, formatCreated, modelLine, permissionLabel, toolsOn,
 } from '../chatInfo';
 
 const SHOWN_DOCUMENTS = 8;
@@ -29,6 +31,11 @@ function ChatInfoPanel({
   }, [chatId, documentsKey]);
 
   useEffect(() => { setShowAllDocuments(false); }, [chatId]);
+
+  // The settings that aren't at their defaults, so a chat that has been tuned says so
+  const [schema, setSchema] = useState(null);
+  useEffect(() => { loadSchema().then(setSchema).catch(() => {}); }, []);
+  const tuned = schema && config ? changedSummary(schema, config) : [];
 
   const totals = documentTotals(documents || []);
   const context = contextSummary(contextUsage);
@@ -115,14 +122,24 @@ function ChatInfoPanel({
         {!config && <div className="info-quiet">loading…</div>}
         {config && (
           <dl className="info-list">
-            <div><dt>model</dt><dd>{model || '—'}</dd></div>
+            <div><dt>model</dt><dd>{modelLine(config, model) || '—'}</dd></div>
+            {config.llm_temperature > 0 && <div><dt>temperature</dt><dd>{config.llm_temperature}</dd></div>}
+            {documents && documents.length > 0 && (
+              <div><dt>search</dt><dd>{config.retrieval_mode} · top {config.retrieval_top_k}{config.retrieval_rerank !== 'none' ? ' · rerank' : ''}</dd></div>
+            )}
             <div><dt>mode</dt><dd>{config.agent_enabled ? 'agent' : 'classic: search, then answer'}</dd></div>
             {config.agent_enabled && <div><dt>code</dt><dd>{permissionLabel(config.permission_mode)}</dd></div>}
             {config.agent_enabled && <div><dt>tools</dt><dd>{tools.join(' · ')}</dd></div>}
             {config.agent_enabled && <div><dt>step limit</dt><dd>{config.max_agent_steps}</dd></div>}
           </dl>
         )}
-        <button type="button" className="info-link" onClick={onOpenAgent}>agent settings</button>
+        {tuned.length > 0 && (
+          <details className="info-tuned">
+            <summary>{tuned.length} {tuned.length === 1 ? 'setting differs' : 'settings differ'} from the defaults</summary>
+            <ul>{tuned.map((t) => <li key={t.key} title={t.key}><span>{t.label}</span><span>{t.value}</span></li>)}</ul>
+          </details>
+        )}
+        <button type="button" className="info-link" onClick={onOpenAgent}>settings</button>
       </section>
 
       {(parent || branches.length > 0) && (

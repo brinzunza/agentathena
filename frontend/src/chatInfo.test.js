@@ -1,6 +1,6 @@
 import {
   readPanelOpen, savePanelOpen, formatTokens, contextCells, contextSummary, documentTotals,
-  permissionLabel, toolsOn, branchFacts, exchangeCount,
+  permissionLabel, toolsOn, branchFacts, exchangeCount, modelLine,
 } from './chatInfo';
 
 const usage = (over = {}) => ({
@@ -57,6 +57,15 @@ describe('documents, tools and branches', () => {
   test('documentTotals counts documents and chunks', () => {
     expect(documentTotals([{ chunk_count: 4 }, { chunk_count: 6 }, {}])).toEqual({ count: 3, chunks: 10 });
     expect(documentTotals(undefined)).toEqual({ count: 0, chunks: 0 });
+  });
+
+  test('modelLine says which model the chat answers with', () => {
+    expect(modelLine(null, 'Claude · haiku')).toBe('Claude · haiku');
+    expect(modelLine({}, 'Claude · haiku')).toBe('Claude · haiku');
+    expect(modelLine({ llm_provider: 'ollama' }, 'Claude · haiku')).toBe('Ollama · its default model');
+    expect(modelLine({ llm_provider: 'ollama', llm_model: 'qwen3:8b' }, 'x')).toBe('Ollama · qwen3:8b');
+    expect(modelLine({ llm_model: 'gpt-4o' }, 'x')).toBe('gpt-4o');
+    expect(modelLine(null, undefined)).toBe('');
   });
 
   test('permissionLabel explains each mode', () => {

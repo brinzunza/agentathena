@@ -45,6 +45,7 @@ export function settleStep(step) {
 export const APPROVAL_NOTE = {
   chat: 'ran without asking: you allowed this for the chat',
   bypass: 'ran without asking: this chat is in bypass mode',
+  tool: 'ran without asking: you set this tool to allow',
 };
 
 // What an approval request says, by what is being approved: `ask` is the prompt shown to the user,

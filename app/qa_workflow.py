@@ -5,6 +5,7 @@ from typing import List, Tuple, TypedDict
 
 from langgraph.graph import END, START, StateGraph
 from llm_prompts import (
+    chain_args,
     get_answer_grader,
     get_generator,
     get_hallucination_grader,
@@ -131,12 +132,13 @@ def get_sources_metadata(documents) -> List[dict]:
     return sources
 
 
-def build_graph(retriever, files_path=None):
+def build_graph(retriever, files_path=None, config=None):
     """
     Build and compile the QA workflow graph.
 
     Args:
         retriever: Document retriever instance
+        config: the chat's settings, for the model's parameters
         files_path: the chat's folder of Markdown documents. When given, the model reads the section
             around each matched chunk instead of the chunk alone (small-to-big, see document_processor)
 
@@ -146,11 +148,12 @@ def build_graph(retriever, files_path=None):
     # Built once per graph (build_graph is called fresh for every request),
     # so each request picks up whichever provider is currently configured
     # instead of freezing whatever was active at process startup.
-    generator = get_generator()
-    hallucination_grader = get_hallucination_grader()
-    answer_grader = get_answer_grader()
-    question_rewriter = get_question_rewriter()
-    relevance_checker = get_relevance_checker()
+    chain = chain_args(config)
+    generator = get_generator(**chain)
+    hallucination_grader = get_hallucination_grader(**chain)
+    answer_grader = get_answer_grader(**chain)
+    question_rewriter = get_question_rewriter(**chain)
+    relevance_checker = get_relevance_checker(**chain)
 
     def retrieve(state):
         """Retrieve relevant documents for the question."""
@@ -184,8 +187,8 @@ def build_graph(retriever, files_path=None):
         print(f"Relevance check: {len(documents)}/{len(state['documents'])} chunks kept")
 
         if files_path:
-            from document_processor import expand_to_parents, parents_text
-            documents_text = parents_text(expand_to_parents(documents, files_path))
+            from retrieval import context_text
+            documents_text = context_text(documents, files_path, config, getattr(retriever, "chroma_db_path", None))
         else:
             documents_text = "".join(doc.page_content for doc in documents)
 

@@ -57,6 +57,16 @@ const PERMISSION_LABELS = {
   bypass: 'bypass: runs code without asking',
 };
 
+// The model a chat answers with: what its settings name, else the provider it chose, else the app's active one
+export function modelLine(config, fallback) {
+  if (!config) return fallback || '';
+  const providers = { openai: 'OpenAI', anthropic: 'Claude', ollama: 'Ollama' };
+  const provider = providers[config.llm_provider] || '';
+  if (config.llm_model) return provider ? `${provider} · ${config.llm_model}` : config.llm_model;
+  if (provider) return `${provider} · its default model`;
+  return fallback || '';
+}
+
 export const permissionLabel = (mode) => PERMISSION_LABELS[mode] || mode || '';
 
 // The tools the agent has in this chat, from its settings

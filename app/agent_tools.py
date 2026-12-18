@@ -23,6 +23,7 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from html.parser import HTMLParser
+from functools import partial
 from typing import Callable, Dict, List, Optional, Tuple
 from urllib.parse import urljoin, urlparse
 
@@ -31,9 +32,14 @@ from langchain_core.tools import StructuredTool
 
 import approvals
 import chat_manager
+import settings_schema
 import context_manager
 import file_changes
-from document_processor import expand_to_parents, get_retriever, has_documents, list_documents
+from document_processor import has_documents, list_documents
+from retrieval import assemble, retrieve
+from turn_trace import Trace
+
+_SETTING_DEFAULTS = settings_schema.defaults()
 
 MAX_TOOL_OUTPUT_CHARS = 6000
 # Uploaded documents up to this size (all of them together) can be handed to
@@ -206,18 +212,18 @@ PAGE_CANDIDATES = 3
 PAGE_EXCERPT_CHARS = 2200
 
 
-def read_top_pages(results, count: int = PAGES_TO_READ, candidates: int = PAGE_CANDIDATES):
+def read_top_pages(results, count: int = PAGES_TO_READ, candidates: int = PAGE_CANDIDATES, limit: Optional[int] = None):
     """
     Fetch the first few results in parallel and keep the first `count` that
     gave readable text, as [(url, text)]. Pages that fail or are empty are
     skipped; this never raises.
     """
     urls = [r["href"] for r in results[:candidates] if r.get("href")]
-    if not urls:
+    if not urls or count <= 0:
         return []
     try:
         with ThreadPoolExecutor(max_workers=len(urls)) as pool:
-            texts = list(pool.map(fetch_page, urls))
+            texts = list(pool.map(partial(fetch_page, limit=limit) if limit else fetch_page, urls))
     except Exception:
         return []
     pages = [(url, text) for url, text in zip(urls, texts) if text and not text.startswith("error:")]
@@ -279,8 +285,8 @@ def check_public_url(url: str) -> Optional[str]:
     return None
 
 
-def fetch_page(url: str) -> str:
-    """Download a public web page and return its readable text."""
+def fetch_page(url: str, limit: Optional[int] = None) -> str:
+    """Download a public web page and return its readable text, cut to `limit` characters."""
     try:
         with httpx.Client(timeout=15, follow_redirects=False,
                           headers={"User-Agent": "Mozilla/5.0 (compatible; AthenaAgent/1.0)"}) as client:
@@ -305,7 +311,7 @@ def fetch_page(url: str) -> str:
                     text = body.decode(response.encoding or "utf-8", errors="replace")
                     if "html" in content_type or text.lstrip().lower().startswith(("<!doctype", "<html")):
                         text = extract_page_text(text)
-                    return _clip(text) or "error: the page had no readable text"
+                    return _clip(text, limit or MAX_TOOL_OUTPUT_CHARS) or "error: the page had no readable text"
             return "error: too many redirects"
     except httpx.HTTPError as e:
         return f"error: couldn't fetch the page ({e})"
@@ -313,11 +319,11 @@ def fetch_page(url: str) -> str:
 
 # --- Python sandbox ---
 
-def _limit_child_resources():
+def _limit_child_resources(timeout: Optional[int] = None):
     """Runs in the child before exec: cap CPU time and the size of any file it writes."""
     os.setsid()
     for limit, value in (
-        (resource.RLIMIT_CPU, PYTHON_TIMEOUT_SECONDS + 2),      # a backstop: the wall-clock timeout should always be first
+        (resource.RLIMIT_CPU, (timeout or PYTHON_TIMEOUT_SECONDS) + 2),      # a backstop: the wall-clock timeout should always be first
         (resource.RLIMIT_FSIZE, 20 * 1024 * 1024),
     ):
         try:
@@ -446,7 +452,7 @@ def friendly_tool_error(name: str, error: Exception) -> str:
     return f"error: {error}"
 
 
-def run_python_code(code: str, workspace: str) -> str:
+def run_python_code(code: str, workspace: str, timeout: Optional[int] = None, max_output: Optional[int] = None) -> str:
     """
     Run code in a separate Python process inside the chat's workspace folder.
 
@@ -474,10 +480,10 @@ def run_python_code(code: str, workspace: str) -> str:
         process = subprocess.Popen(
             [sys.executable, "-I", script_path],
             cwd=workspace, env=env, stdout=out, stderr=subprocess.STDOUT,
-            stdin=subprocess.DEVNULL, preexec_fn=_limit_child_resources,
+            stdin=subprocess.DEVNULL, preexec_fn=partial(_limit_child_resources, timeout),
         )
         try:
-            process.wait(timeout=PYTHON_TIMEOUT_SECONDS)
+            process.wait(timeout=timeout or PYTHON_TIMEOUT_SECONDS)
         except subprocess.TimeoutExpired:
             timed_out = True
             try:
@@ -487,16 +493,16 @@ def run_python_code(code: str, workspace: str) -> str:
             process.wait()
 
     with open(out_path, "rb") as f:
-        output = f.read(MAX_PYTHON_OUTPUT_CHARS * 2).decode("utf-8", errors="replace")
+        output = f.read((max_output or MAX_PYTHON_OUTPUT_CHARS) * 2).decode("utf-8", errors="replace")
     for path in (out_path, script_path):
         try:
             os.remove(path)
         except OSError:
             pass
 
-    result = _clip(output.strip(), MAX_PYTHON_OUTPUT_CHARS) or "(no output)"
+    result = _clip(output.strip(), max_output or MAX_PYTHON_OUTPUT_CHARS) or "(no output)"
     if timed_out:
-        result += f"\n[stopped: ran longer than {PYTHON_TIMEOUT_SECONDS} seconds]"
+        result += f"\n[stopped: ran longer than {timeout or PYTHON_TIMEOUT_SECONDS} seconds]"
     elif process.returncode != 0:
         result += f"\n[exit code {process.returncode}]"
     changed = sorted(
@@ -518,6 +524,8 @@ class ToolBox:
         self.config = config
         self.chroma_db_path, self.files_path = chat_manager.get_chat_paths(chat_id)
         self.retrieved_docs: List = []
+        self.trace = Trace()                     # timings, tokens and tool calls for the developer view (turn_trace.py)
+        self.retrievals: List[dict] = []         # the trace of each search this reply made (see retrieval.py)
         # Context tools the model may use this run. Empty unless the caller
         # opts in: a tool that rewrites the conversation's memory must not
         # be one a small model can wander into on its own.
@@ -532,6 +540,14 @@ class ToolBox:
     @property
     def has_documents(self) -> bool:
         return has_documents(self.chroma_db_path)
+
+    def setting(self, key: str):
+        """One of this chat's settings (the default for one an older config doesn't have)."""
+        return self.config.get(key, _SETTING_DEFAULTS[key])
+
+    def permission_override(self, tool_name: str) -> str:
+        """What the chat's settings say about asking before this tool: inherit, ask, allow or deny."""
+        return (self.setting("tools_permissions") or {}).get(tool_name, "inherit")
 
     @staticmethod
     def kind_of(tool_name: str) -> Optional[str]:
@@ -556,7 +572,8 @@ class ToolBox:
         kind = self.kind_of(tool_name)
         if not kind or self.config["permission_mode"] == "safe":
             return None
-        return approvals.how_it_proceeds(self.config["permission_mode"], self.chat_id, kind, self.dangers(tool_name, args))
+        return approvals.how_it_proceeds(self.config["permission_mode"], self.chat_id, kind, self.dangers(tool_name, args),
+                                         self.permission_override(tool_name))
 
     def permission_prompt(self, tool_name: str, args: dict) -> Optional[Tuple[str, str]]:
         """
@@ -582,7 +599,7 @@ class ToolBox:
             replaces = "\nTHIS REPLACES THE FILE THAT IS ALREADY THERE\n" if os.path.exists(target) else "\n"
             text = f"save to {target}{replaces}{len(content):,} characters, {content.count(chr(10)) + 1} lines\n\n{content}"
         dangers = self.dangers(tool_name, args)
-        if approvals.how_it_proceeds(mode, self.chat_id, kind, dangers):
+        if approvals.how_it_proceeds(mode, self.chat_id, kind, dangers, self.permission_override(tool_name)):
             return None
         heading = approvals.why_asked(mode, self.chat_id, kind, dangers)
         return kind, f"{heading}\n\n{text}" if heading else text
@@ -593,7 +610,9 @@ class ToolBox:
         """Search the user's own uploaded documents (their files). Use this FIRST for any question about facts, policies, numbers or content that could be in their documents. Returns the most relevant excerpts."""
         if not self.has_documents:
             return "no documents have been uploaded to this chat yet"
-        children = get_retriever(self.chroma_db_path, top_k=4).invoke(query)
+        result = retrieve(self.chroma_db_path, query, self.config)
+        self.retrievals.append(result.trace)
+        children = result.children
         if not children:
             return "no matching excerpts found"
         # What matched is the small chunk, so that is what gets cited and highlighted. What the model reads is the
@@ -604,10 +623,13 @@ class ToolBox:
                 self._seen_chunks.add(key)
                 self.retrieved_docs.append(child)
         lines = []
-        for i, found in enumerate(expand_to_parents(children, self.files_path), 1):
-            if found.expanded:
+        located = self.config.get("retrieval_location_header", True)
+        for i, found in enumerate(assemble(children, self.files_path, self.config, self.chroma_db_path), 1):
+            if found.expanded and located:
                 where = f"characters {found.start}-{found.end} of {found.total}"
                 lines.append(f'[{i}] from "{found.name}" ({where}; the match is inside this section):\n{found.text}')
+            elif found.expanded:
+                lines.append(f'[{i}] from "{found.name}":\n{found.text}')
             else:
                 lines.append(f'[{i}] from "{found.name}":\n{_clip(found.text, MAX_CHUNK_CHARS)}')
         return "\n\n".join(lines)
@@ -632,7 +654,8 @@ class ToolBox:
         with open(path, "r", encoding="utf-8") as f:
             content = f.read()
         offset = max(0, int(offset))
-        piece = content[offset:offset + 4000]
+        page = self.setting("tools_read_chars")
+        piece = content[offset:offset + page]
         end = offset + len(piece)
         note = f"\n[characters {offset}-{end} of {len(content)}" + (f"; call again with offset={end} for more]" if end < len(content) else "; end of document]")
         return piece + note
@@ -642,11 +665,14 @@ class ToolBox:
             return []
         return [d["name"] for d in list_documents(self.chroma_db_path, self.files_path)]
 
-    def small_documents(self, limit: int = MAX_AUTO_READ_CHARS) -> List[Tuple[str, str]]:
+    def small_documents(self, limit: Optional[int] = None) -> List[Tuple[str, str]]:
         """
         The full text of every uploaded document as [(name, text)], if they are
         together small enough to give the model whole - otherwise [].
         """
+        limit = self.setting("tools_preread_chars") if limit is None else limit
+        if limit <= 0:
+            return []
         documents, total = [], 0
         for name in self.document_names():
             path = os.path.join(self.files_path, f"{name}.md")
@@ -671,21 +697,22 @@ class ToolBox:
 
     def web_search(self, query: str) -> str:
         """Search the public web. Use for current events, recent facts, and anything the user's documents would not contain. Returns titles, links and snippets."""
-        results, last_error = search_web(query)
+        results, last_error = search_web(query, max_results=self.setting("tools_web_results"))
         if not results:
             return ("error: the search engines returned nothing for that query"
                     + (f" ({last_error})" if last_error else "")
                     + ". try a shorter or differently worded query before giving up.")
         snippets = "\n\n".join(f"{r.get('title', '')}\n{r.get('href', '')}\n{r.get('body', '')}" for r in results)
-        pages = read_top_pages(results)
+        count = self.setting("tools_web_pages")
+        pages = read_top_pages(results, count=count, candidates=count + 1, limit=self.setting("tools_page_chars"))
         if not pages:
             return snippets
-        excerpts = "\n\n".join(f"[{url}]\n{_clip(text, PAGE_EXCERPT_CHARS)}" for url, text in pages)
+        excerpts = "\n\n".join(f"[{url}]\n{_clip(text, self.setting('tools_web_excerpt_chars'))}" for url, text in pages)
         return f"{snippets}\n\n--- text from the top pages ---\n\n{excerpts}"
 
     def fetch_url(self, url: str) -> str:
         """Read the text of a public web page."""
-        return fetch_page(url)
+        return fetch_page(url, self.setting("tools_page_chars"))
 
     # -- utilities --
 
@@ -710,8 +737,14 @@ class ToolBox:
             return {**file_changes.snapshot_workspace(workspace), **file_changes.snapshot_paths(named)}
 
         before = look()
+        # Only what differs from the defaults is passed, so the plain call stays the plain call
+        limits = {}
+        if self.setting("tools_code_timeout") != _SETTING_DEFAULTS["tools_code_timeout"]:
+            limits["timeout"] = self.setting("tools_code_timeout")
+        if self.setting("tools_code_output_chars") != _SETTING_DEFAULTS["tools_code_output_chars"]:
+            limits["max_output"] = self.setting("tools_code_output_chars")
         try:
-            return run_python_code(code, workspace)
+            return run_python_code(code, workspace, **limits)
         finally:
             self.changes.record_workspace(workspace, home, before, look())
 
@@ -773,6 +806,8 @@ class ToolBox:
         """Descriptions that depend on this machine: the sandbox calls its folder `~`, so say where the real one is."""
         home = real_home()
         return {
+            "read_document": ("Read a whole uploaded document in order, "
+                              f"{self.setting('tools_read_chars')} characters at a time starting at `offset`."),
             CODE_TOOL: (
                 "Run Python code and return what it printed. pandas and numpy are available. The working directory "
                 "is this chat's workspace, and `~` in the code means that folder, not the user's home. Files saved "
@@ -819,6 +854,11 @@ class ToolBox:
         context_manager.record_turn(self.chat_id, f"Remember: {fact}", "Noted.")
         return "saved"
 
+    def allowed_tool_names(self) -> set:
+        """The tools this chat's settings leave on: not switched off, and not set to deny."""
+        denied = {name for name, mode in (self.setting("tools_permissions") or {}).items() if mode == "deny"}
+        return set(settings_schema.enabled_tools(self.config)) - denied
+
     def tools(self, include_context_tools: bool = True) -> List[StructuredTool]:
         """The tools to offer the model, per this chat's config."""
         descriptions = self.tool_descriptions()
@@ -846,4 +886,4 @@ class ToolBox:
                 make(self.remember, "remember"),
             ]
             offered += [tool for tool in context_tools if tool.name in self.context_tools_allowed]
-        return offered
+        return [tool for tool in offered if tool.name in self.allowed_tool_names()]

@@ -1,5 +1,6 @@
 """A scripted stand-in for a chat model, so agent tests are deterministic."""
 
+
 import json
 
 from langchain_core.messages import AIMessageChunk
@@ -52,3 +53,9 @@ class _Bound:
 
     def stream(self, messages):
         return self.parent.stream(messages, with_tools=True)
+
+
+def retrieving(children, trace=None):
+    """A stand-in for retrieval.retrieve that finds exactly `children`, whatever is asked."""
+    from retrieval import RetrievalResult
+    return lambda path, query, config=None, llm=None: RetrievalResult(list(children), [], trace or {"query": query})

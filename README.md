@@ -28,6 +28,8 @@ A document-grounded AI agent. Upload PDFs, ask questions about them, and let the
 - **Memory you control.** The context the model sees is stored per chat, editable, and sized by a token budget. Edit it from the context screen or with slash commands.
 - **Background research.** `/research <topic>` plans sub-questions, investigates each with your documents and the web, and writes a report you can download as Markdown. It keeps running if you leave the chat.
 - **Code stays out of the way.** Code in a reply isn't shown as it is written: a small sign says *Building…* (cells laying down one by one, with a live line count) and turns to *Built* when the block is done. Afterwards a short snippet reads as normal and a long block folds behind *show code*; the code a step ran folds the same way (an approval prompt always shows it in full, since you're deciding on it). At the end of the reply, every file it created, edited or deleted is listed with its line counts, and a click shows the diff. The list covers files saved with `save_code`, files code writes into the chat's workspace, and files code writes to a place in your home folder that it spells out as text (such as `/Users/you/Desktop/app.py`); a path the code builds while it runs can't be seen, so it may be missing from the list. Nothing is listed that didn't change. Diffs are saved with the reply, and long ones (or files that aren't text) are listed without one.
+- **Tunable, down to the details.** The **settings** screen (sidebar) is drawn from one schema (`app/settings_schema.py`) and holds about 55 settings per chat in six groups, each with its range, unit, help text and the name of the setting it is stored under. A dot marks anything not at its default and resets it; a filter finds a setting by any word; settings that don't apply to the chosen provider or method say why. **Use for new chats** saves the current settings as what new chats start with, and settings export to and import from a JSON file. See *Tuning* below.
+- **See what a reply did.** Under each agent reply a *trace* line says which model answered, how many model calls, tool calls and searches it took, tokens where the provider reports them, and the time. Open it for the sampling that was actually sent, each model call and tool call with its duration and size, every search with its candidates (vector and keyword scores, what was dropped and why) and the settings that weren't at their defaults. Traces carry sizes and scores, never the text of a prompt or an answer.
 - **A panel beside the chat.** The chat card has a panel on its right, on the same paper, about the open chat: the documents in its database (with chunk counts), a graphic of the model's memory (how much of the token budget is used, and a cell for each exchange showing whether it is still sent to the model or has been left out), the agent's model, code permission and tools, and the chat's branches. Each part links to the screen that edits it. `details` in the sidebar (or the × on the panel) hides it, and it is hidden on its own when the window is under about 1180 px wide.
 - **Terminal.** A read-only console under the chat (`terminal` in the sidebar, or ctrl + `) that logs what the agent does as it does it: each tool call, the Python it ran, and what came back. It runs nothing itself.
 - **Chat niceties.** Markdown rendering (tables, code, lists), copy, regenerate and edit-last-message, stop, and chat history that survives a reload.
@@ -51,11 +53,25 @@ A document-grounded AI agent. Upload PDFs, ask questions about them, and let the
 
 **Ingestion.** PDFs are converted to Markdown, with images described by a vision model (`gemma3:4b` through Ollama, only needed for PDFs that contain images). The text is split into chunks and each chunk is prefixed with a short AI-generated summary of where it sits in the document (contextual retrieval). Chunks are embedded locally with Nomic and stored in a per-chat Chroma database. Embeddings always run locally, whichever chat provider you use.
 
-**Small chunks to find, bigger sections to read.** The search matches small chunks (about 1200 characters), so a question about one clause finds that clause. The model is then given the larger section of the document each hit sits in (about 3000 characters, split at headings and paragraphs, at most 9000 in all), so it can see which part of the document a passage is from and what surrounds it. Hits in the same section are shown once. Sections aren't stored: each chunk already records where it starts in the document's Markdown file, so the section is worked out from that file when you ask, which means chats indexed earlier get it with nothing re-embedded. The answer still cites and highlights the small chunk that matched. If the document can't be read or has changed since it was indexed, the model gets the chunk alone. The sizes are constants at the top of the retrieval section of `app/document_processor.py`.
+**Small chunks to find, bigger sections to read.** The search matches small chunks (1200 characters by default; chunking is a setting), so a question about one clause finds that clause. The model is then given the larger section of the document each hit sits in (about 3000 characters, split at headings and paragraphs, at most 9000 in all), so it can see which part of the document a passage is from and what surrounds it. Hits in the same section are shown once. Sections aren't stored: each chunk already records where it starts in the document's Markdown file, so the section is worked out from that file when you ask, which means chats indexed earlier get it with nothing re-embedded. The answer still cites and highlights the small chunk that matched. If the document can't be read or has changed since it was indexed, the model gets the chunk alone. The sizes are settings (*retrieval*, *chunking*); the defaults are the ones above.
 
 **Answering.** Each message runs a tool-calling loop (`app/agent.py`): the model either answers or asks for tools, the results go back to it, and this repeats up to a step limit you can set. If the model can't call tools, or you turn the agent off, a classic flow takes over: retrieve, drop chunks that aren't relevant to the question, then answer. A LangGraph workflow with answer grading and query rewriting (`app/qa_workflow.py`) backs the non-streaming endpoint.
 
 **Small local models.** Models around 3B parameters are unreliable at choosing tools, so the code guards against the common mistakes: no tools for small talk, no code unless the message is about code, documents before the web, and a retry when a tool call comes back as broken JSON. A larger model such as `llama3.1:8b` follows instructions noticeably better but answers more slowly.
+
+## Tuning
+
+Every setting is per chat; a new chat copies the saved defaults (or the built-in ones). Changes to cheap settings save as you make them. The ones that mean re-indexing, and (while *try changes without saving* is on) the retrieval ones, wait for **apply**.
+
+| Group | What you can set |
+|---|---|
+| **model** | Provider and model for this chat, a cheaper *utility model* for housekeeping (titles, compaction, query rewriting, reranking, grading), temperature, top-p, max output tokens, context window (Ollama), seed, stop sequences, and extra instructions added to the system prompt. Only what a provider accepts is sent to it: Claude's current models take none of temperature, top-p, seed or stop, and the screen says so. *The prompt* shows the exact system prompt and tool descriptions the next reply starts from. |
+| **retrieval** | Method: *similarity*, *MMR* (varied results), *keyword* (BM25) or *hybrid* (meaning and keywords fused by rank, with a weight and the RRF constant). Passages kept and candidate pool, a minimum score, query rewriting, multi-query or HyDE, LLM reranking, restricting to named documents, a per-document cap, dropping near-duplicates. What the model reads: the matched chunk alone, its section, its neighbouring chunks or the whole document, with size and character limits, ordering and the location header. Every search stage fails soft: if a model call fails the search carries on without it and the trace says so. |
+| **chunking** | Chunk size and overlap, the splitter (paragraphs, or Markdown headings first) and whether each chunk gets a model-written summary line (one model call per chunk). These apply when documents are indexed, so the *index* panel compares what each document was built with against the settings and **rebuild the index** re-chunks and re-embeds from the stored Markdown. The new index is built beside the old one and swapped in only when complete. |
+| **tools** | Switch any tool off (the model isn't told it exists), set the web tools' result counts and page sizes, the code timeout and output limit, how much of a document one read returns, and when a small document is read whole. Each code tool can be set to *ask* (even in bypass), *allow* (no prompt, except for risky code) or *deny*, over the chat's permission mode. |
+| **context**, **agent** | The memory budget, auto-compaction, the agent on or off, code permission and the step limit. |
+
+**Try a search** (retrieval tab) runs a query with the settings as they are, or with unsaved changes next to the saved ones, and shows what the model would be given, without asking a question. The same engine answers questions, so what you see is what the agent gets (`POST /chats/{id}/retrieval/preview`).
 
 ## Requirements
 
@@ -134,7 +150,7 @@ Settings live in `.env` (or are set from the app). All are optional.
 | `OLLAMA_MODEL` | Ollama chat model | `llama3.2:latest` |
 | `LLM_FALLBACK` | `openai`, `anthropic` or `ollama`: answer with this provider when the chosen one is unusable (no credits, bad key, overloaded, unreachable). Off by default, because it sends your messages and the documents' text to a different provider | unset |
 
-Per-chat settings (tools on or off, code permission, step limit, web search, context size) are in the app and saved with each chat.
+Per-chat settings (model, retrieval, chunking, tools, code permission, context) are in the app and saved with each chat in `config.json`; see *Tuning*. `GET /settings/schema` lists every one with its default and range.
 
 ## Safety notes
 
@@ -176,7 +192,11 @@ app/                  core logic, shared by the API
   research.py           background research jobs
   llm_config.py         OpenAI / Claude / Ollama selection and keys
   llm_prompts.py        prompts
-  document_processor.py chunking, contextual summaries, embeddings, retrieval
+  settings_schema.py    every per-chat setting: type, default, range, help; validation
+  retrieval.py          search engine: similarity, MMR, BM25, hybrid, rewrite, rerank, assembly
+  index_state.py        what each document was indexed with; stale detection
+  turn_trace.py         per-reply trace: model calls, tools, tokens, searches
+  document_processor.py chunking, contextual summaries, embeddings, sections
   pdf_converter.py      PDF to Markdown with image descriptions
   qa_workflow.py        LangGraph workflow (classic pipeline)
   chat_manager.py       per-chat storage: messages, context, config

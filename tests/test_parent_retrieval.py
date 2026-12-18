@@ -12,6 +12,7 @@ from langchain_text_splitters import RecursiveCharacterTextSplitter
 
 import agent_tools as tools
 import document_processor as dp
+from fakes import retrieving
 
 
 def make_document(sections=6, words_per_section=420):
@@ -121,7 +122,7 @@ def test_sections_are_worked_out_once_per_version_of_a_file(library, monkeypatch
     dp._spans_cache.clear()
     calls = []
     real = dp._split_into_sections
-    monkeypatch.setattr(dp, "_split_into_sections", lambda text: calls.append(1) or real(text))
+    monkeypatch.setattr(dp, "_split_into_sections", lambda text, size=dp.PARENT_CHUNK_SIZE: calls.append(1) or real(text, size))
     child = child_containing(library, "s2w10 ")
     dp.expand_to_parents([child], library["files"])
     dp.expand_to_parents([child], library["files"])
@@ -149,7 +150,7 @@ def make_box(chat_id, monkeypatch, library, children):
     box = tools.ToolBox(chat_id, chat_manager.get_config(chat_id))
     box.files_path = library["files"]
     monkeypatch.setattr(tools, "has_documents", lambda path: True)
-    monkeypatch.setattr(tools, "get_retriever", lambda path, top_k: type("R", (), {"invoke": lambda self, q: children})())
+    monkeypatch.setattr(tools, "retrieve", retrieving(children))
     return box
 
 

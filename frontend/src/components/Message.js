@@ -4,6 +4,7 @@ import AgentSteps from './AgentSteps';
 import ResearchCard from './ResearchCard';
 import ReplyBody from './ReplyBody';
 import FileChanges from './FileChanges';
+import TurnTrace from './TurnTrace';
 
 // Error codes (from the backend) that the API key settings can fix
 const SETTINGS_ERROR_CODES = new Set(['no_credits', 'invalid_key', 'ollama_unreachable']);
@@ -92,6 +93,7 @@ function Message({
       {message.role === 'assistant' && !message.streaming && message.files?.length > 0 && (
         <FileChanges files={message.files} />
       )}
+      {message.role === 'assistant' && !message.streaming && message.trace && <TurnTrace trace={message.trace} />}
       {finished && (
         <MessageActions>
           <CopyButton text={message.content} />

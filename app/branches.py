@@ -178,7 +178,7 @@ def merge_into_parent(branch_id: str, mode: str, message_indexes: Optional[List[
         # Clearing the branch's chat leaves it shorter than where it started: all of it is new then
         start = branch["branch_point"] or 0
         since = branch_messages[start:] if start <= len(branch_messages) else branch_messages
-        text = context_manager.summarize_branch(name, since, focus)
+        text = context_manager.summarize_branch(name, since, focus, chat_manager.get_config(parent_id))
         new_messages = [
             {"role": "system", "content": f"Merged a summary of the branch “{name}”"},
             {"role": "assistant", "content": text, "sources": None, "response_time": None, "merged_from": branch_id},

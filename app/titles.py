@@ -46,12 +46,12 @@ def heuristic_title(question: str) -> str:
     return (title[:1].upper() + title[1:]) if title else ""
 
 
-def generate_title(question: str, answer: str, writer: Optional[Callable] = None) -> str:
+def generate_title(question: str, answer: str, writer: Optional[Callable] = None, config=None) -> str:
     """A title for an exchange: the model's if it gives a usable one, else one made from the question."""
     try:
         if writer is None:
             import llm_prompts          # not at import: it reads the provider settings
-            writer = llm_prompts.get_title_writer()
+            writer = llm_prompts.get_title_writer(**llm_prompts.chain_args(config))
         title = clean_title(writer.invoke({"question": question[:600], "answer": (answer or "")[:ANSWER_CHARS]}))
         if title and title.lower() != PLACEHOLDER_NAME:
             return title
@@ -67,6 +67,14 @@ def is_untitled(chat_id: str) -> bool:
         return False
 
 
+def _config_of(chat_id: str):
+    """The chat's settings, or None: a title must never fail because of them."""
+    try:
+        return chat_manager.get_config(chat_id)
+    except Exception:
+        return None
+
+
 def title_chat(chat_id: str, question: str, answer: str, writer: Optional[Callable] = None) -> Optional[str]:
     """
     Give a still-untitled chat its title. Returns the title, or None if the chat has a name already (or is gone).
@@ -74,7 +82,7 @@ def title_chat(chat_id: str, question: str, answer: str, writer: Optional[Callab
     """
     if not is_untitled(chat_id):
         return None
-    title = generate_title(question, answer, writer)
+    title = generate_title(question, answer, writer, _config_of(chat_id))
     if not title:
         return None
     return chat_manager.set_generated_title(chat_id, title)

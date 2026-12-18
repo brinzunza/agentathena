@@ -21,7 +21,7 @@ import chat_manager
 import context_manager
 from agent import agent_loop, today_string
 from agent_tools import SAVE_TOOL, ToolBox, real_home
-from llm_prompts import get_research_planner, get_research_writer, research_note_prompt, tool_hint_lines
+from llm_prompts import chain_args, get_research_planner, get_research_writer, research_note_prompt, tool_hint_lines
 
 MAX_SUBQUESTIONS = 5
 STEPS_PER_SUBQUESTION = 8
@@ -164,7 +164,7 @@ def _run(chat_id: str, job: dict, cancel: threading.Event, classify_error: Calla
         # No one is watching to approve code, so it runs only if the chat is set to bypass.
         toolbox = ToolBox(chat_id, config, allow_code=config["permission_mode"] == "bypass", interactive=False)
 
-        job["plan"] = _parse_plan(get_research_planner().invoke({"topic": job["topic"]})) or [job["topic"]]
+        job["plan"] = _parse_plan(get_research_planner(**chain_args(config)).invoke({"topic": job["topic"]})) or [job["topic"]]
         job["phase"] = "researching"
         _save(chat_id, job)
 
@@ -224,7 +224,7 @@ def _run(chat_id: str, job: dict, cancel: threading.Event, classify_error: Calla
             job["current"] = ""
             _save(chat_id, job)
             notes_text = "\n\n".join(f"Q: {n['question']}\n{n['text']}" for n in job["notes"])[:MAX_NOTES_CHARS]
-            writer = get_research_writer()
+            writer = get_research_writer(**chain_args(config))
             try:
                 report = writer.invoke({"topic": job["topic"], "notes": notes_text})
             except Exception as e:

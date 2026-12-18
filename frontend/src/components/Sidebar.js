@@ -139,7 +139,7 @@ function Sidebar({
           <div className="sidebar-section">
             <div className="sidebar-label">session</div>
             <button onClick={onOpenAgent} className="nav-item">
-              agent
+              settings
             </button>
             <button
               onClick={onToggleTerminal}

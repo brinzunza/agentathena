@@ -19,7 +19,7 @@ import NewChatModal from './components/NewChatModal';
 import ApiKeyModal from './components/ApiKeyModal';
 import ContextModal from './components/ContextModal';
 import SearchModal from './components/SearchModal';
-import AgentModal from './components/AgentModal';
+import SettingsModal from './components/SettingsModal';
 import MergeModal from './components/MergeModal';
 import ChatInfoPanel from './components/ChatInfoPanel';
 import InfoPage from './components/InfoPage';
@@ -838,6 +838,8 @@ function App() {
                 : step
             )),
           }));
+        } else if (data.type === 'trace') {
+          patchReply({ trace: data.trace });      // how the reply was made, shown under it (components/TurnTrace.js)
         } else if (data.type === 'notice') {
           patchReply(message => ({
             ...message,
@@ -1186,8 +1188,9 @@ function App() {
         )}
 
         {showAgent && activeChatId && (
-          <AgentModal
+          <SettingsModal
             chatId={activeChatId}
+            defaultProvider={apiKeyStatus?.provider_id}
             onChanged={setChatConfig}
             onClose={() => close('agent')}
           />

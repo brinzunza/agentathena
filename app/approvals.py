@@ -30,10 +30,12 @@ KIND_SAVE = "save"
 ASKED = "asked"         # the user was shown it and said yes
 CHAT = "chat"           # the user said yes to this kind of call for the whole chat
 BYPASS = "bypass"       # the chat is in bypass mode
+TOOL = "tool"           # the chat's settings say this tool never asks
 
 APPROVAL_NOTES = {
     CHAT: "ran without asking: you allowed this for the chat",
     BYPASS: "ran without asking: this chat is in bypass mode",
+    TOOL: "ran without asking: you set this tool to allow",
 }
 
 
@@ -112,13 +114,17 @@ def forget_chat(chat_id: str) -> None:
 
 # --- the decision ---
 
-def how_it_proceeds(mode: str, chat_id: str, kind: str, dangers: List[str]) -> Optional[str]:
+def how_it_proceeds(mode: str, chat_id: str, kind: str, dangers: List[str], override: str = "inherit") -> Optional[str]:
     """
-    How a call that needs approval gets it without being asked: CHAT or BYPASS, or None when the user has to be
+    How a call that needs approval gets it without being asked: CHAT, BYPASS or TOOL, or None when the user has to be
     asked. Anything dangerous always has to be asked about; in "safe" mode such calls never get this far.
+    `override` is what the chat's settings say about this one tool: "ask" always asks (even in bypass mode),
+    "allow" never does, "inherit" leaves it to the mode.
     """
-    if dangers:
+    if dangers or override == "ask":
         return None
+    if override == "allow":
+        return TOOL
     if mode == "bypass":
         return BYPASS
     if mode == "ask" and is_allowed(chat_id, kind):

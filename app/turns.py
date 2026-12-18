@@ -125,6 +125,8 @@ class TurnRecorder:
                     step["permission"] = {**step["permission"], "state": event["state"]}
         elif kind == "files":
             reply["files"] = event["files"]         # the whole list so far: each event replaces the last
+        elif kind == "trace":
+            reply["trace"] = event["trace"]            # what the reply cost and how it was made (turn_trace.py)
         elif kind == "notice":
             reply["notice"] = _join_notice(reply.get("notice"), event["message"])
         elif kind == "sources" and event.get("content"):

@@ -22,11 +22,12 @@ import chat_manager
 import context_manager
 import llm_config
 import llm_errors
+import turn_trace
 from redaction import redact
 from agent_tools import (
     SAVE_TOOL, ToolBox, create_permission_request, friendly_tool_error, invalid_arguments, real_home, wait_for_decision,
 )
-from llm_prompts import MAX_BOOST, _chat_llm, build_agent_system_prompt, tool_hint_lines
+from llm_prompts import MAX_BOOST, _chat_llm, build_agent_system_prompt, has_model_settings, own_provider, tool_hint_lines
 from qa_workflow import get_sources_metadata
 
 RESULT_PREVIEW_CHARS = 700
@@ -290,7 +291,8 @@ def agent_loop(messages: list, toolbox: ToolBox, max_steps: int, include_context
 
     def build_llm():
         # With nothing changed it is the plain call, so the usual path (and anything that stands in for it) is unchanged
-        options = {**({"boost": boost} if boost else {}), **({"provider": provider} if provider else {})}
+        options = {**({"boost": boost} if boost else {}), **({"provider": provider} if provider else {}),
+                   **({"config": toolbox.config} if has_model_settings(toolbox.config) else {})}
         model = _chat_llm(**options)
         return model, model.bind_tools(tools)
 
@@ -300,7 +302,7 @@ def agent_loop(messages: list, toolbox: ToolBox, max_steps: int, include_context
     previous_calls = {}     # call signature -> (status, result), so a repeat can be answered with what happened
     # With documents uploaded, the web is only for what they don't cover.
     # Small models reach for the web first anyway, so enforce the order.
-    docs_exist = toolbox.has_documents
+    docs_exist = toolbox.has_documents and bool(DOCUMENT_TOOLS & set(tools_by_name))   # nothing to search first if the tools are off
     docs_searched = docs_read
     malformed_retries = 0
     written = ""            # the answer so far when a cut-off reply is being continued
@@ -319,6 +321,7 @@ def agent_loop(messages: list, toolbox: ToolBox, max_steps: int, include_context
             turn_text = ""
             saw_tool_call = False
             stitcher = Stitcher(written) if written else None
+            elapsed = toolbox.trace.stopwatch()
             try:
                 for chunk in runner.stream(messages):
                     aggregate = chunk if aggregate is None else aggregate + chunk
@@ -335,24 +338,29 @@ def agent_loop(messages: list, toolbox: ToolBox, max_steps: int, include_context
                     if rest:
                         turn_text += rest
                         yield {"type": "chunk", "content": rest}
+                toolbox.trace.model_call(elapsed(), aggregate, runner is llm_with_tools, provider)
                 break
             except Exception as error:
                 # Only a call that failed before it said anything can be made again without the user seeing
                 # a seam; a reply that broke off half way is reported as the failure it is.
-                failure = llm_errors.classify(error, llm_config.provider_label(provider))
+                failure = llm_errors.classify(error, llm_config.provider_label(provider or own_provider(toolbox.config)))
                 if turn_text or saw_tool_call:
                     raise
                 if failure.retryable and attempt < len(failure.retries):
+                    toolbox.trace.note(f"model call failed ({failure.code}), retry {attempt + 1}")
                     _wait(failure.retries[attempt])
                     attempt += 1
                     continue
                 other = llm_config.fallback_provider() if failure.fallback and provider is None else None
+                if other == own_provider(toolbox.config):
+                    other = None              # the chat already uses it: it can't be the way out
                 if not other:
                     raise
                 provider = other
+                toolbox.trace.note(f"model call failed ({failure.code}): continued on {other}")
                 llm, llm_with_tools = build_llm()
                 attempt = 0
-                yield {"type": "notice", "message": (f"{llm_config.provider_label()} didn't answer ({failure.message.rstrip('.')}), "
+                yield {"type": "notice", "message": (f"{llm_config.provider_label(own_provider(toolbox.config))} didn't answer ({failure.message.rstrip('.')}), "
                                                      f"so this reply came from {llm_config.provider_label(other)}.")}
         tool_calls = [] if out_of_steps or aggregate is None else (aggregate.tool_calls or [])
         streamed_text = turn_text
@@ -379,6 +387,7 @@ def agent_loop(messages: list, toolbox: ToolBox, max_steps: int, include_context
                 # The reply ran out of room mid-way. Ask the model to carry on from where it stopped, and
                 # let the continuation stream onto the same reply, so a long answer arrives whole.
                 continuations += 1
+                toolbox.trace.note(f"reply hit the length limit: continuation {continuations}")
                 written += turn_text
                 if base_length is None:
                     base_length = len(messages)
@@ -400,6 +409,7 @@ def agent_loop(messages: list, toolbox: ToolBox, max_steps: int, include_context
             # A tool call that ran out of room has arguments that stop mid-way. Ask again with more room
             # rather than running half a program or giving up on it.
             boost += 1
+            toolbox.trace.note("a tool call hit the length limit: asked again with a higher output limit")
             llm, llm_with_tools = build_llm()
             continue
         messages.append(aggregate)
@@ -414,6 +424,7 @@ def agent_loop(messages: list, toolbox: ToolBox, max_steps: int, include_context
             signature = (name, json.dumps(args, sort_keys=True, default=str))
             status = STEP_OK
             basis = None
+            tool_ms = None          # only a tool that actually ran has a duration
             if cut_off:
                 result, status = TOOL_CUT_OFF, STEP_ERROR
             elif name in ("web_search", "fetch_url") and docs_exist and not docs_searched:
@@ -451,6 +462,7 @@ def agent_loop(messages: list, toolbox: ToolBox, max_steps: int, include_context
                                    "(search_documents or read_document for anything about their documents), or say what "
                                    "you could not do."), STEP_DENIED
                 else:
+                    elapsed_tool = toolbox.trace.stopwatch()
                     try:
                         result = str(tools_by_name[name].invoke(args))
                         if name in OUTSIDE_TOOLS:
@@ -459,8 +471,10 @@ def agent_loop(messages: list, toolbox: ToolBox, max_steps: int, include_context
                             status = STEP_ERROR
                     except Exception as e:
                         result, status = friendly_tool_error(name, e), STEP_ERROR
+                    tool_ms = elapsed_tool()
                 previous_calls[signature] = (status, result)
 
+            toolbox.trace.tool_call(step_id, name, status, tool_ms, len(result))
             shown = redact(result)      # before it is cut, so a secret split by the cut isn't left half showing
             event = {"type": "step_result", "id": step_id, "status": status,
                      "result": shown[:RESULT_PREVIEW_CHARS] + ("…" if len(shown) > RESULT_PREVIEW_CHARS else "")}
@@ -557,6 +571,38 @@ def lookup_note(tool: str, args: dict) -> str:
     return f'{label} "{detail[:80]}"' if label and detail else ""
 
 
+def knowledge_text(toolbox: ToolBox, names: List[str], preread: list) -> str:
+    """What the system prompt says about the user's documents."""
+    if preread:
+        return ("The user's uploaded " + ("documents are" if len(preread) > 1 else "document is")
+                + " included in their message below. Answer from it.")
+    if names and not DOCUMENT_TOOLS & {tool.name for tool in toolbox.tools()}:
+        return ("The user has uploaded documents (" + ", ".join(names) + "), but the tools to read them are switched "
+                "off in this chat. If asked about them, say you can't read them here.")
+    if names:
+        return ("Documents the user has uploaded: " + ", ".join(names) + ". Search them when a question is "
+                "about what the documents contain (not for things the user said in this conversation), and "
+                "prefer them to your memory or the web for that.")
+    return "The user has not uploaded any documents to this chat."
+
+
+def preview_prompt(chat_id: str, config: dict) -> dict:
+    """
+    What the model is told before it reads a question, under this chat's settings: the system prompt and the
+    tools it is offered with their descriptions. A question can narrow it further (code and file tools are held
+    back unless it asks for them), so this is the widest the prompt gets.
+    """
+    toolbox = ToolBox(chat_id, config)
+    toolbox.context_tools_allowed = set()
+    offered = [tool for tool in toolbox.tools()]
+    names = toolbox.document_names()
+    knowledge = knowledge_text(toolbox, names, [])
+    tools_text = "Tools:\n" + tool_hint_lines({tool.name for tool in offered}, real_home())
+    system = build_agent_system_prompt(tools_text, today_string(), knowledge, [], instructions=config.get("llm_system_prompt", ""))
+    return {"system_prompt": redact(system), "chars": len(system),
+            "tools": [{"name": tool.name, "description": tool.description} for tool in offered]}
+
+
 def run_agent(chat_id: str, question: str, history: List[Tuple[str, str]], config: dict) -> Iterator[dict]:
     """
     Answer one user message with the agent, yielding SSE-ready event dicts:
@@ -577,7 +623,8 @@ def run_agent(chat_id: str, question: str, history: List[Tuple[str, str]], confi
     # When the user points at "this project" and what they uploaded is small, read it
     # for them before the model's first turn. Left to choose, a small model reached for
     # run_python to "print a summary" and, once denied, answered from general knowledge.
-    preread = toolbox.small_documents() if use_tools and refers_to_documents(question) else []
+    documents_readable = bool(DOCUMENT_TOOLS & {tool.name for tool in toolbox.tools()})     # not if the chat switched them off
+    preread = toolbox.small_documents() if use_tools and documents_readable and refers_to_documents(question) else []
     # Having the whole text, the model has nothing to search for - and offered the
     # document tools anyway, it called them again, even passing its own instructions
     # as a document name.
@@ -593,19 +640,12 @@ def run_agent(chat_id: str, question: str, history: List[Tuple[str, str]], confi
     if answer_directly:
         use_tools = False
 
-    if preread:
-        knowledge = ("The user's uploaded " + ("documents are" if len(preread) > 1 else "document is")
-                     + " included in their message below. Answer from it.")
-    elif names:
-        knowledge = ("Documents the user has uploaded: " + ", ".join(names) + ". Search them when a question is "
-                     "about what the documents contain (not for things the user said in this conversation), and "
-                     "prefer them to your memory or the web for that.")
-    else:
-        knowledge = "The user has not uploaded any documents to this chat."
+    knowledge = knowledge_text(toolbox, names, preread)
     offered = {tool.name for tool in toolbox.tools()} - withheld
     tool_lines = tool_hint_lines(offered, real_home())
     tools_text = "You have no tools for this message; answer directly." if answer_directly else "Tools:\n" + tool_lines
-    system_prompt = build_agent_system_prompt(tools_text, today_string(), knowledge, stated_facts(history))
+    system_prompt = build_agent_system_prompt(tools_text, today_string(), knowledge, stated_facts(history),
+                                                instructions=config.get("llm_system_prompt", ""))
     messages = [SystemMessage(content=system_prompt)] + history_to_messages(history) + [HumanMessage(content=model_question)]
 
     for number, (doc_name, doc_text) in enumerate(preread, 1):
@@ -682,4 +722,5 @@ def run_agent(chat_id: str, question: str, history: List[Tuple[str, str]], confi
         yield {"type": "notice", "message": TRUNCATED_NOTICE}
     if answer.strip() and context_manager.maybe_auto_compact(chat_id):
         yield {"type": "notice", "message": "older messages were folded into the context summary."}
+    yield {"type": "trace", "trace": turn_trace.finish(toolbox.trace, config, toolbox.retrievals, steps)}
     yield {"type": "complete", "response_time": time.time() - start, "steps": steps}
