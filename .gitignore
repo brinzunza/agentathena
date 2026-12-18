@@ -32,3 +32,7 @@ Thumbs.db
 desktop/node_modules/
 desktop/src-tauri/target/
 desktop/src-tauri/gen/
+
+# Python caches
+__pycache__/
+.pytest_cache/
