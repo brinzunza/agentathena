@@ -21,8 +21,8 @@ import subprocess
 import sys
 import tempfile
 
-# Every third-party package imported by app/ and backend/main.py (the Streamlit front end in
-# app/main.py is separate). tests/test_env_check.py fails if one is added without being listed here.
+# Every third-party package imported by app/ and backend/main.py.
+# tests/test_env_check.py fails if one is added without being listed here.
 REQUIRED = (
     "chromadb", "ddgs", "dotenv", "fastapi", "httpx", "langchain_anthropic", "langchain_chroma",
     "langchain_community", "langchain_core", "langchain_nomic", "langchain_ollama", "langchain_openai",

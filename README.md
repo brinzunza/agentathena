@@ -209,8 +209,6 @@ tests/                backend tests; tests/live/ for real-model scenarios
 docs/                 demo video
 ```
 
-`app/main.py` is an older standalone Streamlit front end for the original single-document pipeline. It hasn't been updated for chats or the agent.
-
 ## Limitations
 
 - PDFs only, up to 200 MB each. Unfinished uploads are discarded after a day.
