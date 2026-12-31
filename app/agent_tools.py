@@ -136,6 +136,8 @@ _MATH_FUNCTIONS = {
 }
 _MATH_CONSTANTS = {"pi": math.pi, "e": math.e}
 MAX_EXPONENT = 1000
+MAX_RESULT_BITS = 12_000        # about 3,600 digits. Without it 9**999**999 would work away for hours
+_TAKES_SEVERAL = {"min", "max", "round", "log"}
 
 
 def _eval_node(node):
@@ -143,9 +145,15 @@ def _eval_node(node):
         return node.value
     if isinstance(node, ast.BinOp) and type(node.op) in _BINARY_OPS:
         left, right = _eval_node(node.left), _eval_node(node.right)
-        if isinstance(node.op, ast.Pow) and abs(right) > MAX_EXPONENT:
-            raise ValueError(f"exponent too large (limit {MAX_EXPONENT})")
-        return _BINARY_OPS[type(node.op)](left, right)
+        if isinstance(node.op, ast.Pow):
+            if abs(right) > MAX_EXPONENT:
+                raise ValueError(f"exponent too large (limit {MAX_EXPONENT})")
+            if isinstance(left, int) and isinstance(right, int) and left.bit_length() * abs(right) > MAX_RESULT_BITS:
+                raise ValueError("the result is too large")
+        value = _BINARY_OPS[type(node.op)](left, right)
+        if isinstance(value, complex):
+            raise ValueError("the result is not a real number")
+        return value
     if isinstance(node, ast.UnaryOp) and type(node.op) in _UNARY_OPS:
         return _UNARY_OPS[type(node.op)](_eval_node(node.operand))
     if isinstance(node, ast.Name) and node.id in _MATH_CONSTANTS:
@@ -156,22 +164,39 @@ def _eval_node(node):
     raise ValueError("only numbers, + - * / // % **, parentheses, pi, e and basic math functions are allowed")
 
 
+def _without_thousands_commas(expression: str) -> str:
+    """"1,234 * 2" -> "1234 * 2". Between the arguments of a function that takes several, a comma stays: max(5,100)."""
+    out, inside = [], []            # `inside`: for each open bracket, whether commas separate arguments there
+    for at, char in enumerate(expression):
+        if char == "(":
+            name = re.search(r"([A-Za-z_]\w*)\s*$", expression[:at])
+            inside.append(bool(name) and name.group(1) in _TAKES_SEVERAL)
+        elif char == ")" and inside:
+            inside.pop()
+        elif (char == "," and not (inside and inside[-1]) and expression[:at][-1:].isdigit()
+                and re.match(r"\d{3}(?!\d)", expression[at + 1:])):
+            continue
+        out.append(char)
+    return "".join(out)
+
+
 def evaluate_expression(expression: str) -> str:
     """Safely evaluate an arithmetic expression (an AST whitelist, never eval)."""
     # "1,234" thousands separators and ^ for powers, which models often write
-    expression = re.sub(r"(?<=\d),(?=\d{3}\b)", "", expression.strip()).replace("^", "**")
+    expression = _without_thousands_commas(expression.strip()).replace("^", "**")
     try:
-        tree = ast.parse(expression, mode="eval")
-        value = _eval_node(tree.body)
+        value = _eval_node(ast.parse(expression, mode="eval").body)
+        if isinstance(value, float):
+            value = float(f"{value:.12g}")  # 0.17 * 4320 -> 734.4, not 734.4000000000001
+            if value.is_integer() and abs(value) < 1e15:
+                value = int(value)
+        return str(value)
     except ZeroDivisionError:
         return "error: division by zero"
     except (ValueError, SyntaxError, TypeError, OverflowError) as e:
         return f"error: {e}"
-    if isinstance(value, float):
-        value = float(f"{value:.12g}")  # 0.17 * 4320 -> 734.4, not 734.4000000000001
-        if value.is_integer() and abs(value) < 1e15:
-            value = int(value)
-    return str(value)
+    except (RecursionError, MemoryError):
+        return "error: that expression is too long"
 
 
 # --- Web search ---
@@ -270,17 +295,21 @@ def check_public_url(url: str) -> Optional[str]:
     anything else on the user's machine or network) answers on private
     addresses, so a page must never be able to point the agent at those.
     """
-    parsed = urlparse(url)
-    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+    try:
+        parsed = urlparse(url)
+        host, port = parsed.hostname, parsed.port
+    except ValueError as e:
+        return f"that isn't a valid URL ({e})"
+    if parsed.scheme not in ("http", "https") or not host:
         return "only http and https URLs can be fetched"
     try:
-        addresses = {info[4][0] for info in socket.getaddrinfo(parsed.hostname, parsed.port or 443)}
-    except socket.gaierror:
-        return f"can't resolve {parsed.hostname}"
+        addresses = {info[4][0] for info in socket.getaddrinfo(host, port or 443)}
+    except (socket.gaierror, UnicodeError):
+        return f"can't resolve {host}"
     for address in addresses:
         ip = ipaddress.ip_address(address.split("%")[0])
-        if (ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved
-                or ip.is_multicast or ip.is_unspecified):
+        ip = getattr(ip, "ipv4_mapped", None) or ip
+        if not ip.is_global or ip.is_multicast or ip.is_reserved:
             return "that address is on a private network, so it was not fetched"
     return None
 
@@ -308,12 +337,15 @@ def fetch_page(url: str, limit: Optional[int] = None) -> str:
                         body += chunk
                         if len(body) > MAX_PAGE_DOWNLOAD_BYTES:
                             break
-                    text = body.decode(response.encoding or "utf-8", errors="replace")
+                    try:
+                        text = body.decode(response.encoding or "utf-8", errors="replace")
+                    except LookupError:             # the page names an encoding Python doesn't have
+                        text = body.decode("utf-8", errors="replace")
                     if "html" in content_type or text.lstrip().lower().startswith(("<!doctype", "<html")):
                         text = extract_page_text(text)
                     return _clip(text, limit or MAX_TOOL_OUTPUT_CHARS) or "error: the page had no readable text"
             return "error: too many redirects"
-    except httpx.HTTPError as e:
+    except (httpx.HTTPError, httpx.InvalidURL) as e:
         return f"error: couldn't fetch the page ({e})"
 
 
@@ -462,12 +494,18 @@ def run_python_code(code: str, workspace: str, timeout: Optional[int] = None, ma
     the process can still read files and use the network as the user can,
     which is why the "ask" permission mode exists.
     """
-    script_path = os.path.join(workspace, "_athena_run.py")
-    out_path = os.path.join(workspace, "_athena_out.txt")
+    run = uuid.uuid4().hex[:8]          # two replies in one chat may run code at the same time
+    script_path = os.path.join(workspace, f"_athena_run_{run}.py")
+    out_path = os.path.join(workspace, f"_athena_out_{run}.txt")
     with open(script_path, "w", encoding="utf-8") as f:
         f.write(code)
 
-    before = {name: os.path.getmtime(os.path.join(workspace, name)) for name in os.listdir(workspace)}
+    def modified() -> Dict[str, float]:
+        # lstat: a link whose target is gone is still a file in the folder
+        return {entry.name: entry.stat(follow_symlinks=False).st_mtime for entry in os.scandir(workspace)
+                if not entry.name.startswith("_athena_")}
+
+    before = modified()
     env = {
         "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
         "HOME": workspace,
@@ -505,10 +543,7 @@ def run_python_code(code: str, workspace: str, timeout: Optional[int] = None, ma
         result += f"\n[stopped: ran longer than {timeout or PYTHON_TIMEOUT_SECONDS} seconds]"
     elif process.returncode != 0:
         result += f"\n[exit code {process.returncode}]"
-    changed = sorted(
-        name for name in os.listdir(workspace)
-        if name not in before or os.path.getmtime(os.path.join(workspace, name)) != before[name]
-    )
+    changed = sorted(name for name, when in modified().items() if before.get(name) != when)
     if changed:
         result += "\n[files in workspace: " + ", ".join(changed) + "]"
     return result

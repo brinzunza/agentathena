@@ -3,11 +3,12 @@
 // The browser owns the first two: uploading (the bytes are going to the server) and interrupted (the
 // connection broke; it can be resumed). Once every byte is stored the server takes over and reports
 // converting, indexing and cleanup, then completed or error (app/processing_status.py has the same
-// names; a test keeps the two in step).
+// names; a test keeps the two in step). Paused happens on both sides: a row says which with `processing`.
 //
-//   uploading <-> interrupted
+//   uploading <-> interrupted, paused
 //   uploading -> converting -> indexing -> cleanup -> completed
-//                        any processing state -> error
+//                converting, indexing <-> paused
+//                        any processing state -> error, cancelled
 
 export const UPLOADING = 'uploading';
 export const INTERRUPTED = 'interrupted';
@@ -16,15 +17,21 @@ export const INDEXING = 'indexing';
 export const CLEANUP = 'cleanup';
 export const COMPLETED = 'completed';
 export const ERROR = 'error';
+export const PAUSED = 'paused';
+export const CANCELLED = 'cancelled';
 
 export const PROCESSING = new Set([CONVERTING, INDEXING, CLEANUP]);
 
-// Bytes are still moving, or could be once the upload is resumed
-export const isTransferring = (status) => status === UPLOADING || status === INTERRUPTED;
+// Whether a row is about sending the files, rather than about what the server does with them
+export const isTransferring = ({ status, processing }) => (
+  status === UPLOADING || status === INTERRUPTED || (status === PAUSED && !processing)
+);
 // Nothing more will happen to this upload
-export const isFinished = (status) => status === COMPLETED || status === ERROR;
+export const isFinished = (status) => status === COMPLETED || status === ERROR || status === CANCELLED;
+// It goes on only when the user says so
+export const isWaiting = (status) => status === INTERRUPTED || status === PAUSED;
 // Something is working on it right now
-export const isWorking = (status) => !isFinished(status) && status !== INTERRUPTED;
+export const isWorking = (status) => !isFinished(status) && !isWaiting(status);
 
 // How many failed progress checks in a row before the browser stops asking
 export const MAX_POLL_FAILURES = 5;

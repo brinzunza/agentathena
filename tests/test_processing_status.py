@@ -3,6 +3,7 @@ import re
 
 import pytest
 
+import document_jobs
 import main
 import processing_status as pstatus
 
@@ -15,10 +16,14 @@ def entry(status, chat="c1", finished_at=None):
 
 
 class TestStatuses:
-    def test_only_completed_and_error_are_terminal(self):
-        assert pstatus.TERMINAL == {pstatus.COMPLETED, pstatus.ERROR}
+    def test_only_completed_error_and_cancelled_are_terminal(self):
+        assert pstatus.TERMINAL == {pstatus.COMPLETED, pstatus.ERROR, pstatus.CANCELLED}
 
-    @pytest.mark.parametrize("status", [pstatus.UPLOADING, pstatus.CONVERTING, pstatus.INDEXING, pstatus.CLEANUP])
+    def test_a_paused_job_is_neither_working_nor_finished(self):
+        assert not pstatus.is_active(entry(pstatus.PAUSED)) and pstatus.PAUSED not in pstatus.TERMINAL
+        assert pstatus.prune({"p": entry(pstatus.PAUSED)}, now=10 ** 9) == 0
+
+    @pytest.mark.parametrize("status", [pstatus.CONVERTING, pstatus.INDEXING, pstatus.CLEANUP])
     def test_every_stage_in_between_is_active(self, status):
         assert pstatus.is_active(entry(status))
 
@@ -27,7 +32,7 @@ class TestStatuses:
         assert not pstatus.is_active(entry(status))
 
     def test_every_stage_has_a_label_for_failure_messages(self):
-        for stage in (pstatus.UPLOADING, pstatus.CONVERTING, pstatus.INDEXING, pstatus.CLEANUP):
+        for stage in (pstatus.CONVERTING, pstatus.INDEXING, pstatus.CLEANUP):
             assert stage in pstatus.STAGE_LABELS
 
     def test_the_failure_message_names_the_stage_and_the_reason(self):
@@ -87,18 +92,18 @@ class TestTheBackgroundJob:
         self.start()
         pdf = tmp_path / "a.pdf"
         pdf.write_bytes(b"%PDF-1.4")
-        monkeypatch.setattr(main, "pdf_to_markdown", lambda *a, **k: None)
+        monkeypatch.setattr(document_jobs, "pdf_to_markdown", lambda *a, **k: None)
 
         def fail(*a, progress_callback=None, **k):
             progress_callback(3, 10, "a.md")             # got to the indexing stage, 3 chunks in
             raise RuntimeError("embedding model not found")
 
-        monkeypatch.setattr(main, "index_documents", fail)
+        monkeypatch.setattr(document_jobs, "index_documents", fail)
         main.process_documents_background("u1", [str(pdf)], str(tmp_path / "db"), str(tmp_path))
         job = main.upload_progress["u1"]
         assert job["status"] == pstatus.ERROR
         assert job["message"] == "processing failed while indexing the documents: embedding model not found"
-        assert job["progress"] == 50 + int(3 / 10 * 40)     # not reset to zero
+        assert job["progress"] == 50 + int(3 / 10 * 30)     # not reset to zero
         assert "finished_at" in job
 
     def test_a_failure_during_conversion_is_labelled_as_conversion(self, monkeypatch, tmp_path):
@@ -109,7 +114,7 @@ class TestTheBackgroundJob:
         def fail(*a, **k):
             raise ValueError("corrupt pdf")
 
-        monkeypatch.setattr(main, "pdf_to_markdown", fail)
+        monkeypatch.setattr(document_jobs, "pdf_to_markdown", fail)
         main.process_documents_background("u1", [str(pdf)], str(tmp_path / "db"), str(tmp_path))
         assert main.upload_progress["u1"]["message"] == "processing failed while converting the PDFs: corrupt pdf"
 
@@ -117,8 +122,8 @@ class TestTheBackgroundJob:
         self.start()
         pdf = tmp_path / "a.pdf"
         pdf.write_bytes(b"%PDF-1.4")
-        monkeypatch.setattr(main, "pdf_to_markdown", lambda *a, **k: None)
-        monkeypatch.setattr(main, "index_documents", lambda *a, **k: None)
+        monkeypatch.setattr(document_jobs, "pdf_to_markdown", lambda *a, **k: None)
+        monkeypatch.setattr(document_jobs, "index_documents", lambda *a, **k: None)
         main.process_documents_background("u1", [str(pdf)], str(tmp_path / "db"), str(tmp_path))
         job = main.upload_progress["u1"]
         assert job["status"] == pstatus.COMPLETED and job["progress"] == 100 and "finished_at" in job
@@ -143,6 +148,6 @@ class TestTheBrowserKnowsTheSameStates:
         known = set(self.browser_constants().values())
         assert set(pstatus.ALL) <= known, sorted(set(pstatus.ALL) - known)
 
-    def test_the_browser_adds_only_interrupted(self):
+    def test_the_browser_adds_only_the_states_of_sending_a_file(self):
         extra = set(self.browser_constants().values()) - set(pstatus.ALL)
-        assert extra == {"interrupted"}
+        assert extra == {"uploading", "interrupted"}

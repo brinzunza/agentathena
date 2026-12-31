@@ -10,6 +10,7 @@ generator without touching the web server's event loop.
 """
 
 import json
+import logging
 import re
 import time
 import uuid
@@ -18,7 +19,6 @@ from typing import Iterator, List, Optional, Tuple
 
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 
-import chat_manager
 import context_manager
 import llm_config
 import llm_errors
@@ -29,6 +29,8 @@ from agent_tools import (
 )
 from llm_prompts import MAX_BOOST, _chat_llm, build_agent_system_prompt, has_model_settings, own_provider, tool_hint_lines
 from qa_workflow import get_sources_metadata
+
+log = logging.getLogger(__name__)
 
 RESULT_PREVIEW_CHARS = 700
 
@@ -304,6 +306,7 @@ def agent_loop(messages: list, toolbox: ToolBox, max_steps: int, include_context
     # Small models reach for the web first anyway, so enforce the order.
     docs_exist = toolbox.has_documents and bool(DOCUMENT_TOOLS & set(tools_by_name))   # nothing to search first if the tools are off
     docs_searched = docs_read
+    told_to_answer = False
     malformed_retries = 0
     written = ""            # the answer so far when a cut-off reply is being continued
     continuations = 0
@@ -311,7 +314,8 @@ def agent_loop(messages: list, toolbox: ToolBox, max_steps: int, include_context
 
     while True:
         out_of_steps = steps_taken >= max_steps or not use_tools
-        if steps_taken >= max_steps:
+        if steps_taken >= max_steps and not told_to_answer:
+            told_to_answer = True       # once: said again after a cut-off reply, it would undo "continue where you stopped"
             messages.append(HumanMessage(content="You have used all your tool calls. Answer now with what you have."))
 
         attempt = 0
@@ -435,9 +439,9 @@ def agent_loop(messages: list, toolbox: ToolBox, max_steps: int, include_context
             elif signature in previous_calls:
                 result, status = _repeat_message(*previous_calls[signature]), STEP_ERROR
             else:
-                docs_searched = docs_searched or name in ("search_documents", "read_document")
                 approved = True
                 problem = invalid_arguments(tools_by_name[name], args)
+                docs_searched = docs_searched or (not problem and name in ("search_documents", "read_document"))
                 prompt = None if problem else toolbox.permission_prompt(name, args)
                 if prompt and not toolbox.interactive:
                     approved = False        # nobody is there to ask (background research): what needs a yes is refused
@@ -594,7 +598,7 @@ def preview_prompt(chat_id: str, config: dict) -> dict:
     """
     toolbox = ToolBox(chat_id, config)
     toolbox.context_tools_allowed = set()
-    offered = [tool for tool in toolbox.tools()]
+    offered = toolbox.tools()
     names = toolbox.document_names()
     knowledge = knowledge_text(toolbox, names, [])
     tools_text = "Tools:\n" + tool_hint_lines({tool.name for tool in offered}, real_home())
@@ -603,12 +607,13 @@ def preview_prompt(chat_id: str, config: dict) -> dict:
             "tools": [{"name": tool.name, "description": tool.description} for tool in offered]}
 
 
-def run_agent(chat_id: str, question: str, history: List[Tuple[str, str]], config: dict) -> Iterator[dict]:
+def run_agent(chat_id: str, question: str, history: List[Tuple[str, str]], config: dict, record: bool = True) -> Iterator[dict]:
     """
     Answer one user message with the agent, yielding SSE-ready event dicts:
     chunk, reset, step, step_result, files, permission_request, sources, complete,
     or a single `fallback` event when the model can't call tools at all.
-    Provider errors propagate to the caller.
+    Provider errors propagate to the caller. `record=False` leaves the chat's memory alone, for runs that aren't a
+    conversation (the evaluations of agent_runtime.py).
     """
     start = time.time()
     toolbox = ToolBox(chat_id, config)
@@ -650,7 +655,7 @@ def run_agent(chat_id: str, question: str, history: List[Tuple[str, str]], confi
 
     for number, (doc_name, doc_text) in enumerate(preread, 1):
         yield {"type": "step", "id": number, "tool": "read_document", "args": {"name": doc_name}, "thought": ""}
-        yield {"type": "step_result", "id": number, "status": STEP_OK, "result": doc_text[:RESULT_PREVIEW_CHARS]}
+        yield {"type": "step_result", "id": number, "status": STEP_OK, "result": redact(doc_text)[:RESULT_PREVIEW_CHARS]}
     if preread:
         # The text goes in the user's own message, which a small model reads as the
         # thing to answer from; as a made-up tool exchange the 8B model narrated it
@@ -705,11 +710,11 @@ def run_agent(chat_id: str, question: str, history: List[Tuple[str, str]], confi
             return
         raise
 
-    if answer.strip():
+    if answer.strip() and record:
         try:
             context_manager.record_turn(chat_id, question, answer, looked_up[:3])
         except Exception as e:
-            print(f"WARNING: failed to record context: {e}")
+            log.warning("couldn't record the exchange in the chat's context: %s", e)
 
     # Cite documents when the answer leans on them: bolded spans, or no web
     # research that could equally have supplied it.
@@ -720,7 +725,7 @@ def run_agent(chat_id: str, question: str, history: List[Tuple[str, str]], confi
     if cut_off and answer.strip():
         # Said once, about the answer the user actually got: an earlier turn that was cut off was retried
         yield {"type": "notice", "message": TRUNCATED_NOTICE}
-    if answer.strip() and context_manager.maybe_auto_compact(chat_id):
+    if answer.strip() and record and context_manager.maybe_auto_compact(chat_id):
         yield {"type": "notice", "message": "older messages were folded into the context summary."}
     yield {"type": "trace", "trace": turn_trace.finish(toolbox.trace, config, toolbox.retrievals, steps)}
     yield {"type": "complete", "response_time": time.time() - start, "steps": steps}

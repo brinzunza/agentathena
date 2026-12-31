@@ -1,25 +1,10 @@
 #!/bin/bash
 
-# Start the FastAPI backend
-echo "starting ai assistant backend..."
+# The API for development: restarts by itself when a file in backend/ or app/ changes.
+# Listens on this machine only. Set LOG_LEVEL=DEBUG to see more, PORT to use another port.
 
-# Check if we're in a virtual environment, if not create one
-if [[ "$VIRTUAL_ENV" == "" ]]; then
-    echo "creating virtual environment for backend..."
-    python3 -m venv backend_env
-    source backend_env/bin/activate
-fi
+cd "$(dirname "$0")" || exit 1
+source scripts/python.sh
 
-# Install dependencies
-echo "installing backend dependencies..."
-cd backend
-pip install -r requirements.txt
-
-# Install the original app dependencies (from the main app)
-cd ../
-pip install pandas chromadb "langchain-chroma==0.2.6" langchain langchain-community langchain-nomic
-
-# Start the FastAPI server
-echo "starting fastapi server on http://localhost:8000 (this machine only)"
-cd backend
-python -m uvicorn main:app --host 127.0.0.1 --port 8000 --reload
+cd backend || exit 1
+exec "$PYTHON" -m uvicorn main:app --host 127.0.0.1 --port "${PORT:-8000}" --reload --reload-dir . --reload-dir ../app

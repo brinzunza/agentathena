@@ -84,8 +84,11 @@ def effective_model(config: dict) -> Dict[str, Any]:
     sent = {key: value for key, value in options.items() if value not in (None, [], "")}
     if provider == "anthropic":
         sent.pop("temperature", None)          # not sent to Claude (see llm_config.get_llm)
-        for key in ("top_p", "seed", "stop"):
+        for key in ("top_p", "seed", "stop", "num_ctx"):
             sent.pop(key, None)
+        cap = sent.pop("num_predict", None)    # Claude calls it max_tokens
+        if cap:
+            sent.setdefault("max_tokens", cap)
     elif provider == "openai":
         sent.pop("num_ctx", None)
         sent.pop("num_predict", None)

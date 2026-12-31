@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import axios from 'axios';
-import { API_BASE } from '../App';
+import { API_BASE } from '../api';
 import { CloseIcon, SearchIcon } from './Icons';
 import { splitHighlight } from '../searchHighlight';
 

@@ -7,13 +7,14 @@ be overwritten by a stale list. Here the server appends the question when it sta
 the reply up to date as events stream out, and settles it however the turn ends: finished, failed, or
 the browser went away.
 
-`TurnRecorder` applies the same events the browser applies (src/App.js) to a copy of the reply, so
+`TurnRecorder` applies the same events the browser applies (frontend/src/conversation.js) to a copy of the reply, so
 what is saved is what the user watched. The browser still holds its own copy for display, and no longer
 saves it for turns the server recorded.
 """
 
 import threading
 import time
+import uuid
 from typing import Optional
 
 import chat_manager
@@ -40,7 +41,7 @@ def settle_step(step: dict) -> dict:
 
 def settle_reply(message: dict, notice: Optional[str] = None) -> dict:
     """A reply that is no longer being written: not streaming, no step left running."""
-    settled = {key: value for key, value in message.items() if key != "streaming"}
+    settled = {key: value for key, value in message.items() if key not in ("streaming", "turn")}
     if "steps" in settled:
         settled["steps"] = [settle_step(step) for step in settled["steps"]]
     if notice:
@@ -61,7 +62,9 @@ class TurnRecorder:
         self.chat_id = chat_id
         self.question = question
         self.clock = clock
-        self.reply = {"role": "assistant", "content": "", "sources": None, "response_time": None, "streaming": True}
+        # `turn` tells this reply from another one being written in the same chat; it goes once the reply is settled
+        self.reply = {"role": "assistant", "content": "", "sources": None, "response_time": None, "streaming": True,
+                      "turn": uuid.uuid4().hex[:12]}
         self.index: Optional[int] = None     # where the reply sits in the saved list
         self.closed = False
         self.completed = False           # the reply finished normally (not an error, not cut short)
@@ -174,18 +177,23 @@ class TurnRecorder:
             messages[at] = dict(message)
             return messages
 
-        chat_manager.update_messages(self.chat_id, put)
+        try:
+            chat_manager.update_messages(self.chat_id, put)
+        except chat_manager.ChatNotFound:
+            self.closed = True          # the chat was deleted while the reply was being written
 
     def _locate(self, messages: list) -> Optional[int]:
-        """Our reply is the still-streaming assistant message at the position it was appended at."""
-        if self.index is not None and self.index < len(messages):
-            candidate = messages[self.index]
-            if candidate.get("role") == "assistant" and candidate.get("streaming"):
-                return self.index
-        for at in range(len(messages) - 1, -1, -1):
-            if messages[at].get("role") == "assistant" and messages[at].get("streaming"):
-                return at
-        return None
+        """
+        Where our reply is now: usually where it was appended, elsewhere if messages were added or removed before it.
+        None once it is gone, or another reply has been started in its place (stop, then regenerate).
+        """
+        def ours(message):
+            return (message.get("role") == "assistant" and message.get("streaming")
+                    and message.get("turn") == self.reply["turn"])
+
+        if self.index is not None and self.index < len(messages) and ours(messages[self.index]):
+            return self.index
+        return next((at for at in range(len(messages) - 1, -1, -1) if ours(messages[at])), None)
 
 
 def settle_interrupted_replies() -> int:

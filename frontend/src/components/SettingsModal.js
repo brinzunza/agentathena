@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import axios from 'axios';
-import { API_BASE } from '../App';
+import { API_BASE, reasonOf } from '../api';
 import { CloseIcon } from './Icons';
 import { loadSchema } from '../settingsApi';
 import Field from './settings/Field';
@@ -12,18 +12,13 @@ import {
   visibleFields,
 } from '../settings';
 
-const detailText = (err, fallback) => {
-  const detail = err.response?.data?.detail;
-  if (Array.isArray(detail)) return detail.map((d) => (d.field ? `${d.field}: ${d.message}` : d.message)).join('; ');
-  return typeof detail === 'string' ? detail : fallback;
-};
-
 // Every setting a chat has, drawn from the backend's schema. Cheap settings save as they are changed. Settings that
 // need the documents indexed again wait for "apply", and while "try without saving" is on so do the retrieval ones,
 // so a search can be run with them (and next to the saved ones) before anything is changed.
 function SettingsModal({ chatId, onClose, onChanged, defaultProvider, initialTab }) {
   const [schema, setSchema] = useState(null);
-  const [values, setValues] = useState(null);
+  const [saved, setSaved] = useState(null);           // the settings as the server last confirmed them
+  const [saving, setSaving] = useState([]);           // changes on their way to it, oldest first
   const [draft, setDraft] = useState({});
   const [errors, setErrors] = useState({});
   const [tab, setTab] = useState(initialTab || 'model');
@@ -36,6 +31,7 @@ function SettingsModal({ chatId, onClose, onChanged, defaultProvider, initialTab
   const [version, setVersion] = useState(0);          // bumped when saved settings change, for panels that read the server
   const [defaultsSaved, setDefaultsSaved] = useState(false);
   const importInput = useRef(null);
+  const lastRequest = useRef(Promise.resolve());
 
   useEffect(() => {
     let stale = false;
@@ -43,7 +39,7 @@ function SettingsModal({ chatId, onClose, onChanged, defaultProvider, initialTab
       .then(([loaded, config, defaults]) => {
         if (stale) return;
         setSchema(loaded);
-        setValues(config.data);
+        setSaved(config.data);
         setDefaultsSaved(!!defaults.data.saved);
       })
       .catch(() => { if (!stale) setLoadError('could not load the settings'); });
@@ -59,6 +55,8 @@ function SettingsModal({ chatId, onClose, onChanged, defaultProvider, initialTab
     return () => document.removeEventListener('keydown', onKey);
   }, [onClose]);
 
+  // Changes show straight away: they are laid over the confirmed settings until the server has answered
+  const values = useMemo(() => saved && Object.assign({}, saved, ...saving), [saved, saving]);
   const shown = useMemo(() => ({ ...(values || {}), ...draft }), [values, draft]);
   const groups = useMemo(() => fieldsByGroup(schema), [schema]);
   const counts = useMemo(() => (schema && values ? modifiedCounts(schema, shown) : {}), [schema, values, shown]);
@@ -68,29 +66,37 @@ function SettingsModal({ chatId, onClose, onChanged, defaultProvider, initialTab
   const say = (text, tone = 'ok') => setMessage({ text, tone });
 
   const accept = useCallback((config) => {
-    setValues(config);
+    setSaved(config);
     setVersion((v) => v + 1);
     onChanged?.(config);
   }, [onChanged]);
 
-  // Save changes now. The screen shows them straight away and goes back if the server says no.
+  // One request at a time, in the order they were made: each answer is the whole configuration, so answers
+  // arriving out of order would show an old one
+  const inOrder = useCallback((request) => {
+    const result = lastRequest.current.then(request);
+    lastRequest.current = result.catch(() => {});
+    return result;
+  }, []);
+
+  // Save changes now. Only this change goes back if the server says no; others made meanwhile stay.
   const save = useCallback(async (patch) => {
-    const before = values;
-    setValues({ ...values, ...patch });
+    setSaving((all) => [...all, patch]);
     setErrors({});
     setMessage(null);
     try {
-      const { data } = await axios.put(`${API_BASE}/chats/${chatId}/config`, patch);
+      const { data } = await inOrder(() => axios.put(`${API_BASE}/chats/${chatId}/config`, patch));
       accept(data);
       return true;
     } catch (err) {
-      setValues(before);
       const byField = errorsByField(err.response?.data?.detail);
       if (Object.keys(byField).length) setErrors(byField);
-      else say(detailText(err, 'could not save that'), 'error');
+      else say(reasonOf(err, 'could not save that'), 'error');
       return false;
+    } finally {
+      setSaving((all) => all.filter((change) => change !== patch));
     }
-  }, [values, chatId, accept]);
+  }, [chatId, accept, inOrder]);
 
   const fieldOf = (key) => schema.fields.find((f) => f.key === key);
 
@@ -98,10 +104,10 @@ function SettingsModal({ chatId, onClose, onChanged, defaultProvider, initialTab
     const field = fieldOf(key);
     const waits = field.reindex || (trial && field.group === 'retrieval');
     if (waits) {
-      const saved = valueOf(field, values);
+      const current = valueOf(field, values);
       setDraft((d) => {
         const next = { ...d, [key]: value };
-        if (JSON.stringify(value) === JSON.stringify(saved)) delete next[key];
+        if (JSON.stringify(value) === JSON.stringify(current)) delete next[key];
         return next;
       });
       setErrors((e) => { const { [key]: _gone, ...rest } = e; return rest; });
@@ -123,10 +129,10 @@ function SettingsModal({ chatId, onClose, onChanged, defaultProvider, initialTab
     setDraft((d) => Object.fromEntries(Object.entries(d).filter(([k]) => !keys.includes(k))));
     setErrors({});
     try {
-      const { data } = await axios.post(`${API_BASE}/chats/${chatId}/config/reset`, { keys });
+      const { data } = await inOrder(() => axios.post(`${API_BASE}/chats/${chatId}/config/reset`, { keys }));
       accept(data);
     } catch (err) {
-      say(detailText(err, 'could not reset'), 'error');
+      say(reasonOf(err, 'could not reset'), 'error');
     }
   };
 
@@ -145,7 +151,7 @@ function SettingsModal({ chatId, onClose, onChanged, defaultProvider, initialTab
       setDefaultsSaved(true);
       say('new chats will start with these settings');
     } catch (err) {
-      say(detailText(err, 'could not save the defaults'), 'error');
+      say(reasonOf(err, 'could not save the defaults'), 'error');
     }
   };
 
@@ -155,7 +161,7 @@ function SettingsModal({ chatId, onClose, onChanged, defaultProvider, initialTab
       setDefaultsSaved(false);
       say('new chats start with the built-in settings again');
     } catch (err) {
-      say(detailText(err, 'could not clear the defaults'), 'error');
+      say(reasonOf(err, 'could not clear the defaults'), 'error');
     }
   };
 

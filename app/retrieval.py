@@ -16,6 +16,7 @@ The trace is plain data, so the same code serves the answer, the developer's vie
 """
 
 import math
+import os
 import re
 import threading
 import time
@@ -170,7 +171,6 @@ class Candidate:
 
 
 def _base_name(file_name) -> str:
-    import os
     return os.path.basename(file_name or "") or "?"
 
 
@@ -231,10 +231,15 @@ def utility_llm(config: Optional[dict]) -> Callable[[str], str]:
     return ask
 
 
+def without_list_marker(line: str) -> str:
+    """A line without the bullet or number a model put before it. "3.5 GHz limits" is not item 3."""
+    return re.sub(r"^\s*(?:[-*•](?!\*)|\d+[.)](?!\d))\s*", "", line).strip()
+
+
 def _clean_lines(text: str, limit: int) -> List[str]:
     lines = []
     for line in (text or "").splitlines():
-        line = re.sub(r"^\s*(?:[-*•]|\d+[.)])\s*", "", line).strip().strip('"').strip()
+        line = without_list_marker(line).strip('"').strip()
         if line and line.lower() not in (item.lower() for item in lines):
             lines.append(line)
     return lines[:limit]
@@ -367,7 +372,9 @@ def retrieve(chroma_db_path: str, query: str, config: Optional[dict] = None,
             for number, score in clock.run("keyword", bm25_search, corpus, text, pool, allowed):
                 key = corpus.ids[number]
                 if key not in found:
-                    found[key] = Candidate(key, corpus.docs[number])
+                    # A copy: the corpus is shared between searches, and each one writes its ranks on what it returns
+                    doc = corpus.docs[number]
+                    found[key] = Candidate(key, Document(page_content=doc.page_content, metadata=dict(doc.metadata)))
                 found[key].keyword = max(score, found[key].keyword or 0.0)
                 ranked.append(key)
             lists.append((1.0 - weight if mode == "hybrid" else 1.0, ranked, "keyword"))
@@ -394,7 +401,9 @@ def retrieve(chroma_db_path: str, query: str, config: Optional[dict] = None,
 
     if len(lists) <= 1:
         order = list(lists[0][1]) if lists else []
-        if mode == "similarity":
+        if mode == "similarity" and queries == [query] and not hypothetical:
+            # Chroma's index is approximate, so put it in exact order. Not when something other than the question was
+            # searched with: sorting by similarity to the question would undo the rewrite
             order.sort(key=lambda key: -(found[key].vector or 0.0))
     else:
         fused: Dict[str, float] = {}
@@ -472,16 +481,16 @@ def _mmr_order(candidates: List[Candidate], balance: float) -> List[str]:
     `balance` * similarity to the question - (1 - balance) * its similarity to what is already picked.
     """
     usable = [c for c in candidates if c.embedding is not None and c.vector is not None]
-    rest = [c.id for c in candidates if c not in usable]
+    rest = [c.id for c in candidates if c.embedding is None or c.vector is None]
     chosen: List[Candidate] = []
-    remaining = list(usable)
+    remaining = list(range(len(usable)))
+    redundancy = [0.0] * len(usable)            # each one's similarity to the closest already picked
     while remaining:
-        def value(cand: Candidate) -> float:
-            redundancy = max((_cosine(cand.embedding, other.embedding) for other in chosen), default=0.0)
-            return balance * cand.vector - (1 - balance) * redundancy
-        best = max(remaining, key=lambda cand: (value(cand), cand.vector))
-        chosen.append(best)
+        best = max(remaining, key=lambda i: (balance * usable[i].vector - (1 - balance) * redundancy[i], usable[i].vector))
+        chosen.append(usable[best])
         remaining.remove(best)
+        for i in remaining:
+            redundancy[i] = max(redundancy[i], _cosine(usable[i].embedding, usable[best].embedding))
     return [c.id for c in chosen] + rest
 
 

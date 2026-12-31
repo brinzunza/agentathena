@@ -9,7 +9,7 @@ import chat_manager
 import llm_config
 import llm_prompts
 import settings_schema
-from fakes import ScriptedLLM, call, text
+from fakes import ScriptedLLM, text
 
 
 @pytest.fixture
@@ -194,6 +194,6 @@ def test_a_fallback_equal_to_the_chats_own_provider_is_not_used(chat_id, monkeyp
     built = []
     monkeypatch.setattr(agent, "_chat_llm", lambda **kw: built.append(kw) or Failing())
     config = {**chat_manager.get_config(chat_id), "llm_provider": "anthropic"}
-    with pytest.raises(Exception):
+    with pytest.raises(RuntimeError, match="insufficient_quota"):
         list(agent.run_agent(chat_id, "what is 2+2?", [], config))
     assert len(built) == 1          # it didn't "fall back" to the provider that just failed

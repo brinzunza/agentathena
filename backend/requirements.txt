@@ -1,26 +1,22 @@
-fastapi==0.104.1
-uvicorn[standard]==0.24.0
-python-multipart==0.0.6
-pydantic>=2.7.4
-python-jose[cryptography]==3.3.0
-PyMuPDF
-ollama
-langchain
-langchain-community
-langchain-nomic
-langchain-text-splitters
-langchain-core
-langgraph
-pandas
-matplotlib
-seaborn
-numpy
+# What the backend imports (backend/env_check.py checks for these; tests/test_env_check.py keeps the lists in step)
 chromadb
-langchain-chroma==0.2.6
-requests
-langchain-ollama
-nomic[local]
-uvicorn
-httpx
 ddgs
+fastapi>=0.115
+gpt4all>=2.8,<3            # runs the embedding model on this machine
+httpx
 langchain-anthropic
+langchain-chroma>=0.2.6
+langchain-core
+langchain-ollama
+langchain-openai
+langchain-text-splitters
+numpy
+ollama
+pydantic>=2.7.4
+PyMuPDF
+python-dotenv
+starlette
+uvicorn[standard]>=0.24
+
+# For the Python the agent writes (run_python tells the model these are available; numpy is above)
+pandas

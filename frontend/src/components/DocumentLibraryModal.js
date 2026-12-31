@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import axios from 'axios';
-import { API_BASE } from '../App';
+import { API_BASE, reasonOf } from '../api';
 import { CloseIcon, SearchIcon, TrashIcon } from './Icons';
 
 function formatDate(iso) {
@@ -13,7 +13,8 @@ function formatDate(iso) {
 function DocumentLibraryModal({ chatId, onClose, onDocumentDeleted }) {
   const [documents, setDocuments] = useState([]);
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState(null);
+  const [loadError, setLoadError] = useState(null);
+  const [deleteError, setDeleteError] = useState(null);
   const [query, setQuery] = useState('');
   const [confirmingName, setConfirmingName] = useState(null);
   const [deletingName, setDeletingName] = useState(null);
@@ -33,24 +34,25 @@ function DocumentLibraryModal({ chatId, onClose, onDocumentDeleted }) {
 
   const fetchDocuments = async () => {
     setLoading(true);
-    setError(null);
+    setLoadError(null);
     try {
       const response = await axios.get(`${API_BASE}/chats/${chatId}/documents`);
       setDocuments(response.data);
     } catch (err) {
-      setError('failed to load documents');
+      setLoadError(reasonOf(err, 'failed to load documents'));
     }
     setLoading(false);
   };
 
   const handleDelete = async (name) => {
     setDeletingName(name);
+    setDeleteError(null);
     try {
       await axios.delete(`${API_BASE}/chats/${chatId}/documents/${encodeURIComponent(name)}`);
       setDocuments((prev) => prev.filter((doc) => doc.name !== name));
       onDocumentDeleted();
     } catch (err) {
-      setError(`failed to delete "${name}"`);
+      setDeleteError(`"${name}" wasn't deleted: ${reasonOf(err, 'the server did not answer')}`);
     }
     setConfirmingName(null);
     setDeletingName(null);
@@ -84,17 +86,18 @@ function DocumentLibraryModal({ chatId, onClose, onDocumentDeleted }) {
         <div className="modal-body">
           {loading && <div className="modal-empty">loading...</div>}
 
-          {!loading && error && <div className="modal-empty modal-error">{error}</div>}
+          {!loading && loadError && <div className="modal-empty modal-error">{loadError}</div>}
+          {deleteError && <div className="modal-empty modal-error" role="alert">{deleteError}</div>}
 
-          {!loading && !error && documents.length === 0 && (
+          {!loading && !loadError && documents.length === 0 && (
             <div className="modal-empty">no documents indexed yet.</div>
           )}
 
-          {!loading && !error && documents.length > 0 && filtered.length === 0 && (
+          {!loading && !loadError && documents.length > 0 && filtered.length === 0 && (
             <div className="modal-empty">no documents match "{query}".</div>
           )}
 
-          {!loading && !error && filtered.map((doc) => (
+          {!loading && !loadError && filtered.map((doc) => (
             <div key={doc.name} className="document-row">
               <div className="document-row-info">
                 <div className="document-row-name">{doc.name}</div>

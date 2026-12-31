@@ -1,4 +1,4 @@
-from langchain_core.prompts import PromptTemplate, ChatPromptTemplate
+from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.output_parsers import StrOutputParser
 from llm_config import get_llm
 
@@ -201,74 +201,6 @@ def parse_relevance_verdict(response: str) -> bool:
     """
     cleaned = response.strip().strip(".!\"' ").lower()
     return not (cleaned == "none" or cleaned.startswith("none ") or cleaned.startswith("none,"))
-
-
-# Hallucination detection component
-# The generator is now allowed to answer from general knowledge, so this only checks
-# the spans the generator itself marked as Knowledge-Base-sourced (wrapped in **bold**).
-# Unmarked, unbolded text is general knowledge and is not checked against the documents.
-hallucination_prompt = ChatPromptTemplate.from_messages([
-    ("system", """The Answer below may mix general knowledge with facts the model claims come from the
-    Knowledge Base — those claims are wrapped in **bold**. Ignore all non-bold text entirely. For each
-    **bolded** span only, check whether it is actually supported by the Documents or Conversation Context."""),
-    ("user", """Documents:
-    {documents}
-
-    Conversation Context:
-    {conversation_history}
-
-    Answer to evaluate:
-    {generation}
-
-    Score 'no' only if a **bolded** span makes a claim not supported by or contradicting the Documents or
-    Conversation Context. If there are no bolded spans, or all bolded spans are supported, score 'yes'.
-
-    Return only {{"score": "yes"}} or {{"score": "no"}}""")
-])
-
-
-def get_hallucination_grader(config=None):
-    """Fresh hallucination-grading chain, bound to whichever LLM is currently configured."""
-    return hallucination_prompt | _chat_llm(config=config, role="utility") | StrOutputParser()
-
-
-# Answer quality evaluation component
-answer_prompt = ChatPromptTemplate.from_messages([
-    ("system", "Does this answer adequately address the question? Consider the conversation context if relevant."),
-    ("user", """Answer to evaluate:
-    {generation}
-
-    Conversation context:
-    {conversation_history}
-
-    Question:
-    {question}
-
-    Score 'yes' if the answer:
-    - Provides relevant detail
-    - Is relevant to the conversation flow
-
-    Score 'no' if off-topic.
-
-    Return only {{"score": "yes"}} or {{"score": "no"}}""")
-])
-
-
-def get_answer_grader(config=None):
-    """Fresh answer-quality-grading chain, bound to whichever LLM is currently configured."""
-    return answer_prompt | _chat_llm(config=config, role="utility") | StrOutputParser()
-
-
-# Query rewriting component
-rewrite_prompt = ChatPromptTemplate.from_messages([
-    ("system", "Rephrase the user's question so it is clear and self-contained for a search engine."),
-    ("user", "Original Question: {question}\n\nOutput:")
-])
-
-
-def get_question_rewriter(config=None):
-    """Fresh query-rewriting chain, bound to whichever LLM is currently configured."""
-    return rewrite_prompt | _chat_llm(config=config, role="utility") | StrOutputParser()
 
 
 # Context compaction - folds a conversation transcript (optionally preceded

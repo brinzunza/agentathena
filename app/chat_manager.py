@@ -1,4 +1,5 @@
 import json
+import logging
 import os
 import shutil
 import threading
@@ -10,11 +11,39 @@ import chat_index
 import settings_schema
 from document_processor import list_documents
 
+log = logging.getLogger(__name__)
+
 CHATS_ROOT = "chats"
+UNTITLED_NAME = "new chat"
+MAX_CHAT_NAME_CHARS = 80
 
 # Serializes read-modify-write cycles on messages.json (see update_messages).
 _messages_lock = threading.RLock()
 _meta_lock = threading.Lock()
+_config_lock = threading.RLock()
+
+
+class ChatNotFound(ValueError):
+    """There is no chat with that id."""
+
+    def __init__(self, chat_id: str):
+        super().__init__(f"Chat not found: {chat_id}")
+
+
+def _write_json_atomic(path: str, data) -> None:
+    """Replace a JSON file in one step, so a reader (or a crash) never meets half of it."""
+    # A name of its own: two writers sharing one temporary file would trip over each other
+    tmp_path = f"{path}.{uuid.uuid4().hex[:8]}.tmp"
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+        os.replace(tmp_path, path)
+    except BaseException:
+        try:
+            os.remove(tmp_path)
+        except OSError:
+            pass
+        raise
 
 
 def _chat_dir(chat_id: str) -> str:
@@ -38,7 +67,15 @@ def _config_path(chat_id: str) -> str:
 
 
 def get_workspace_path(chat_id: str) -> str:
-    """Absolute path of the chat's scratch folder for agent-run code (created on demand)."""
+    """
+    Absolute path of the chat's scratch folder for agent-run code (created on demand).
+
+    Raises:
+        ChatNotFound: if the chat doesn't exist (it may have been deleted while a tool was about to
+            run; making the folder then would leave one behind that belongs to nothing)
+    """
+    if not chat_exists(chat_id):
+        raise ChatNotFound(chat_id)
     path = os.path.abspath(os.path.join(_chat_dir(chat_id), "workspace"))
     os.makedirs(path, exist_ok=True)
     return path
@@ -59,10 +96,10 @@ def get_messages(chat_id: str) -> List[dict]:
         List of message dicts, oldest first. Empty if none saved yet.
 
     Raises:
-        ValueError: if the chat doesn't exist
+        ChatNotFound: if the chat doesn't exist
     """
     if not chat_exists(chat_id):
-        raise ValueError(f"Chat not found: {chat_id}")
+        raise ChatNotFound(chat_id)
     path = _messages_path(chat_id)
     if not os.path.exists(path):
         return []
@@ -83,7 +120,7 @@ def save_messages(chat_id: str, messages: List[dict]) -> None:
         messages: The complete message list to save
 
     Raises:
-        ValueError: if the chat doesn't exist
+        ChatNotFound: if the chat doesn't exist
     """
     update_messages(chat_id, lambda _: messages)
 
@@ -96,7 +133,7 @@ def update_messages(chat_id: str, updater) -> List[dict]:
     must not interleave with the client saving the same list.
 
     Raises:
-        ValueError: if the chat doesn't exist
+        ChatNotFound: if the chat doesn't exist
     """
     with _messages_lock:
         messages = get_messages(chat_id)
@@ -116,12 +153,37 @@ def get_chat_paths(chat_id: str):
         (chroma_db_path, files_path) tuple
 
     Raises:
-        ValueError: if the chat doesn't exist
+        ChatNotFound: if the chat doesn't exist
     """
     if not chat_exists(chat_id):
-        raise ValueError(f"Chat not found: {chat_id}")
+        raise ChatNotFound(chat_id)
     chat_dir = _chat_dir(chat_id)
     return os.path.join(chat_dir, "chroma_db"), os.path.join(chat_dir, "files")
+
+
+def _all_meta() -> List[dict]:
+    """The metadata of every chat, in no particular order. One that can't be read (being deleted, damaged) is left out."""
+    try:
+        entries = os.listdir(CHATS_ROOT)
+    except FileNotFoundError:
+        return []
+    found = []
+    for entry in entries:
+        meta = _read_json_object(_meta_path(entry))
+        if meta.get("id") == entry and "name" in meta and "created_at" in meta:
+            found.append(meta)
+    return found
+
+
+def _with_details(meta: dict) -> dict:
+    """A chat's metadata as the API returns it: every field present, and how many documents it has."""
+    chat_dir = _chat_dir(meta["id"])
+    try:
+        documents = len(list_documents(os.path.join(chat_dir, "chroma_db"), os.path.join(chat_dir, "files")))
+    except Exception as error:        # one unreadable index must not take every chat off the screen
+        log.warning("couldn't list the documents of chat %s: %s", meta["id"], error)
+        documents = 0
+    return {"parent_id": None, "branch_point": None, "untitled": False, **meta, "document_count": documents}
 
 
 def list_chats() -> List[dict]:
@@ -129,29 +191,16 @@ def list_chats() -> List[dict]:
     List all chats with their document counts, oldest first.
 
     Returns:
-        List of {id, name, created_at, document_count, parent_id, branch_point} dicts
+        List of {id, name, created_at, document_count, parent_id, branch_point, untitled} dicts
     """
-    if not os.path.exists(CHATS_ROOT):
-        return []
+    # One marked "building" is a branch still being copied: not a chat yet
+    chats = [_with_details(meta) for meta in _all_meta() if not meta.get("building")]
+    return sorted(chats, key=lambda c: c["created_at"])
 
-    chats = []
-    for entry in os.listdir(CHATS_ROOT):
-        meta_path = _meta_path(entry)
-        if not os.path.exists(meta_path):
-            continue
-        with open(meta_path, "r", encoding="utf-8") as f:
-            meta = json.load(f)
-        if meta.get("building"):
-            continue          # a branch still being copied: not a chat yet
-        chroma_db_path, files_path = get_chat_paths(entry)
-        meta["document_count"] = len(list_documents(chroma_db_path, files_path))
-        meta.setdefault("parent_id", None)
-        meta.setdefault("branch_point", None)
-        meta.setdefault("untitled", False)
-        chats.append(meta)
 
-    chats.sort(key=lambda c: c["created_at"])
-    return chats
+def get_chat(chat_id: str) -> dict:
+    """One chat, shaped as list_chats() shapes it. Raises ChatNotFound."""
+    return _with_details(get_meta(chat_id))
 
 
 SEARCH_SNIPPET_CHARS = 140
@@ -183,19 +232,9 @@ def search_chats(query: str, limit: int = 50, per_chat: int = 5) -> List[dict]:
         message's position in the chat, or None when the chat's name matched.
     """
     terms = query.lower().split()
-    if not terms or not os.path.exists(CHATS_ROOT):
+    if not terms:
         return []
-
-    chats = []
-    for entry in os.listdir(CHATS_ROOT):
-        try:
-            with open(_meta_path(entry), "r", encoding="utf-8") as f:
-                meta = json.load(f)
-        except (OSError, ValueError):
-            continue
-        if not meta.get("building"):
-            chats.append(meta)
-    chats.sort(key=lambda chat: chat["created_at"], reverse=True)
+    chats = sorted((meta for meta in _all_meta() if not meta.get("building")), key=lambda chat: chat["created_at"], reverse=True)
 
     def matches(text: str) -> bool:
         lowered = text.lower()
@@ -209,7 +248,7 @@ def search_chats(query: str, limit: int = 50, per_chat: int = 5) -> List[dict]:
                     CHATS_ROOT, [chat["id"] for chat in chats], terms, matches):
                 hits.setdefault(chat_id, []).append((position, role, content))
     except chat_index.IndexUnavailable as error:
-        print(f"WARNING: the chat search index couldn't be used ({error}); scanning instead")
+        log.warning("the chat search index couldn't be used (%s); scanning instead", error)
         hits = None
 
     results = []
@@ -261,8 +300,8 @@ def create_chat(name: str, copy_from: Optional[str] = None, in_progress_upload_c
         name: Display name for the new chat
         copy_from: Optional id of an existing chat to clone documents from
         in_progress_upload_chat_ids: chat ids that currently have an upload in
-            progress (from backend/main.py's upload_progress) - copying a
-            chat mid-write risks cloning a half-written collection
+            progress (see document_jobs.py) - copying a chat mid-write risks
+            cloning a half-written collection
         parent_id, branch_point: set when the chat is a branch of another
             (see branches.create_branch): the chat it came from, and how many
             of that chat's messages it started with
@@ -274,31 +313,19 @@ def create_chat(name: str, copy_from: Optional[str] = None, in_progress_upload_c
         The new chat's metadata dict (matches list_chats()'s shape)
 
     Raises:
-        ValueError: if copy_from is set but invalid, or has an upload in progress
+        ValueError: if the name is too long, or copy_from is invalid or has an upload in progress
     """
+    name = (name or "").strip()
+    if len(name) > MAX_CHAT_NAME_CHARS:
+        raise ValueError(f"A chat name can be at most {MAX_CHAT_NAME_CHARS} characters")
     if copy_from is not None:
         if not chat_exists(copy_from):
-            raise ValueError(f"Chat not found: {copy_from}")
+            raise ChatNotFound(copy_from)
         if in_progress_upload_chat_ids and copy_from in in_progress_upload_chat_ids:
             raise ValueError("Source chat has an upload in progress - try again once it finishes")
 
     chat_id = str(uuid.uuid4())
     chat_dir = _chat_dir(chat_id)
-    os.makedirs(chat_dir, exist_ok=True)
-
-    if copy_from is not None:
-        src_chroma_db, src_files = get_chat_paths(copy_from)
-        if os.path.exists(src_chroma_db):
-            shutil.copytree(src_chroma_db, os.path.join(chat_dir, "chroma_db"))
-        if os.path.exists(src_files):
-            shutil.copytree(src_files, os.path.join(chat_dir, "files"))
-        src_index = os.path.join(_chat_dir(copy_from), "index.json")          # how the documents were indexed (index_state.py)
-        if os.path.exists(src_index):
-            shutil.copy2(src_index, os.path.join(chat_dir, "index.json"))
-
-    os.makedirs(os.path.join(chat_dir, "files"), exist_ok=True)
-
-    name = (name or "").strip()
     meta = {
         "id": chat_id,
         # No name given: shown as a placeholder until the first exchange, then named after it (titles.py)
@@ -312,17 +339,27 @@ def create_chat(name: str, copy_from: Optional[str] = None, in_progress_upload_c
         meta["branch_point"] = branch_point
     if building:
         meta["building"] = True
-    with open(_meta_path(chat_id), "w", encoding="utf-8") as f:
-        json.dump(meta, f)
-    if has_saved_defaults():
-        save_config(chat_id, get_default_settings())      # starts from the user's own defaults
 
-    chroma_db_path, files_path = get_chat_paths(chat_id)
-    meta["document_count"] = len(list_documents(chroma_db_path, files_path))
-    meta.setdefault("parent_id", None)
-    meta.setdefault("branch_point", None)
-    meta.setdefault("untitled", False)
-    return meta
+    try:
+        os.makedirs(chat_dir)
+        if copy_from is not None:
+            src_chroma_db, src_files = get_chat_paths(copy_from)
+            if os.path.exists(src_chroma_db):
+                shutil.copytree(src_chroma_db, os.path.join(chat_dir, "chroma_db"))
+            if os.path.exists(src_files):
+                shutil.copytree(src_files, os.path.join(chat_dir, "files"))
+            src_index = os.path.join(_chat_dir(copy_from), "index.json")          # how the documents were indexed (index_state.py)
+            if os.path.exists(src_index):
+                shutil.copy2(src_index, os.path.join(chat_dir, "index.json"))
+        os.makedirs(os.path.join(chat_dir, "files"), exist_ok=True)
+        # Written last: a folder without it isn't a chat, so a half-made copy never shows
+        _write_json_atomic(_meta_path(chat_id), meta)
+        if has_saved_defaults():
+            save_config(chat_id, get_default_settings())      # starts from the user's own defaults
+    except Exception:
+        shutil.rmtree(chat_dir, ignore_errors=True)         # e.g. the disk filled up half way through a copy
+        raise
+    return _with_details(meta)
 
 
 def get_meta(chat_id: str) -> dict:
@@ -330,10 +367,10 @@ def get_meta(chat_id: str) -> dict:
     A chat's stored metadata: {id, name, created_at, parent_id, branch_point}.
 
     Raises:
-        ValueError: if the chat doesn't exist
+        ChatNotFound: if the chat doesn't exist
     """
     if not chat_exists(chat_id):
-        raise ValueError(f"Chat not found: {chat_id}")
+        raise ChatNotFound(chat_id)
     with open(_meta_path(chat_id), "r", encoding="utf-8") as f:
         meta = json.load(f)
     meta.setdefault("parent_id", None)
@@ -355,21 +392,10 @@ def discard_unfinished_chats() -> int:
     Delete chats still marked as being built. Meant for startup, when nothing can be mid-copy:
     one that is left was cut short by a crash or a killed process. Returns how many were removed.
     """
-    if not os.path.exists(CHATS_ROOT):
-        return 0
-    removed = 0
-    for entry in os.listdir(CHATS_ROOT):
-        if not os.path.exists(_meta_path(entry)):
-            continue
-        try:
-            with open(_meta_path(entry), "r", encoding="utf-8") as f:
-                unfinished = json.load(f).get("building")
-        except (OSError, ValueError):
-            continue
-        if unfinished:
-            shutil.rmtree(_chat_dir(entry), ignore_errors=True)
-            removed += 1
-    return removed
+    unfinished = [meta["id"] for meta in _all_meta() if meta.get("building")]
+    for chat_id in unfinished:
+        shutil.rmtree(_chat_dir(chat_id), ignore_errors=True)
+    return len(unfinished)
 
 
 def update_meta(chat_id: str, **fields) -> dict:
@@ -412,19 +438,9 @@ def set_generated_title(chat_id: str, title: str) -> Optional[str]:
         return meta["name"]
 
 
-UNTITLED_NAME = "new chat"
-MAX_CHAT_NAME_CHARS = 80
-
-
 def get_children(chat_id: str) -> List[str]:
     """Ids of the chats branched directly from this one."""
-    if not os.path.exists(CHATS_ROOT):
-        return []
-    children = []
-    for entry in os.listdir(CHATS_ROOT):
-        if entry != chat_id and os.path.exists(_meta_path(entry)) and get_meta(entry).get("parent_id") == chat_id:
-            children.append(entry)
-    return children
+    return [meta["id"] for meta in _all_meta() if meta["id"] != chat_id and meta.get("parent_id") == chat_id]
 
 
 def delete_chat(chat_id: str) -> bool:
@@ -444,7 +460,13 @@ def delete_chat(chat_id: str) -> bool:
         return False
     grandparent = get_meta(chat_id).get("parent_id")
     children = get_children(chat_id)
-    shutil.rmtree(_chat_dir(chat_id))
+    # Without its metadata it is no longer a chat, so anything still working on it stops writing there. What such work
+    # writes while the folder is being removed can keep the folder from going, hence the second pass.
+    os.remove(_meta_path(chat_id))
+    for _ in range(2):
+        shutil.rmtree(_chat_dir(chat_id), ignore_errors=True)
+    if os.path.exists(_chat_dir(chat_id)):
+        log.warning("some files of the deleted chat %s could not be removed", chat_id)
     for child in children:
         update_meta(child, parent_id=grandparent)
     return True
@@ -472,22 +494,15 @@ PERMISSION_MODES = ("safe", "ask", "bypass")
 _context_lock = threading.Lock()
 
 
-def _write_json_atomic(path: str, data) -> None:
-    tmp_path = path + ".tmp"
-    with open(tmp_path, "w", encoding="utf-8") as f:
-        json.dump(data, f)
-    os.replace(tmp_path, path)
-
-
 def get_context(chat_id: str) -> List[dict]:
     """
     Load a chat's context entries, oldest first.
 
     Raises:
-        ValueError: if the chat doesn't exist
+        ChatNotFound: if the chat doesn't exist
     """
     if not chat_exists(chat_id):
-        raise ValueError(f"Chat not found: {chat_id}")
+        raise ChatNotFound(chat_id)
     path = _context_path(chat_id)
     if not os.path.exists(path):
         return []
@@ -510,7 +525,7 @@ def update_context(chat_id: str, updater) -> List[dict]:
         The saved entry list
 
     Raises:
-        ValueError: if the chat doesn't exist
+        ChatNotFound: if the chat doesn't exist
     """
     with _context_lock:
         entries = get_context(chat_id)
@@ -565,10 +580,10 @@ def get_config(chat_id: str) -> dict:
     replaced or clamped (see settings_schema.sanitize).
 
     Raises:
-        ValueError: if the chat doesn't exist
+        ChatNotFound: if the chat doesn't exist
     """
     if not chat_exists(chat_id):
-        raise ValueError(f"Chat not found: {chat_id}")
+        raise ChatNotFound(chat_id)
     return settings_schema.sanitize(_read_json_object(_config_path(chat_id)))
 
 
@@ -577,20 +592,28 @@ def save_config(chat_id: str, config: dict) -> dict:
     Persist a chat's configuration. Only known settings are kept.
 
     Raises:
-        ValueError: if the chat doesn't exist
+        ChatNotFound: if the chat doesn't exist
     """
     if not chat_exists(chat_id):
-        raise ValueError(f"Chat not found: {chat_id}")
+        raise ChatNotFound(chat_id)
     merged = settings_schema.sanitize(config)
     _write_json_atomic(_config_path(chat_id), merged)
     return merged
 
 
+def update_config(chat_id: str, updater) -> dict:
+    """
+    Atomically apply updater(config) -> new_config to a chat's settings, so two changes at once both count.
+
+    Raises:
+        ChatNotFound: if the chat doesn't exist
+    """
+    with _config_lock:
+        return save_config(chat_id, updater(get_config(chat_id)))
+
+
 def reset_config(chat_id: str, keys: Optional[List[str]] = None) -> dict:
     """Put a chat's settings (all of them, or just `keys`) back to the defaults for new chats."""
-    current = get_config(chat_id)
-    base = get_default_settings() if has_saved_defaults() else settings_schema.defaults()
-    for key in (keys if keys is not None else list(base)):
-        if key in base:
-            current[key] = base[key]
-    return save_config(chat_id, current)
+    base = get_default_settings()
+    wanted = base if keys is None else {key: base[key] for key in keys if key in base}
+    return update_config(chat_id, lambda current: {**current, **wanted})

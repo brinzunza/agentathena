@@ -3,6 +3,7 @@
 import ast
 import glob
 import os
+import re
 import subprocess
 import sys
 
@@ -20,8 +21,7 @@ def third_party_imports():
     """Top-level names imported by the backend that are neither standard library nor the project's own."""
     local = {os.path.basename(f)[:-3] for f in glob.glob(os.path.join(ROOT, "app", "*.py")) + glob.glob(os.path.join(ROOT, "backend", "*.py"))}
     found = set()
-    sources = [f for f in glob.glob(os.path.join(ROOT, "app", "*.py")) if os.path.basename(f) != "main.py"]   # app/main.py is Streamlit
-    sources.append(os.path.join(ROOT, "backend", "main.py"))
+    sources = glob.glob(os.path.join(ROOT, "app", "*.py")) + glob.glob(os.path.join(ROOT, "backend", "*.py"))
     for path in sources:
         for node in ast.walk(ast.parse(open(path, encoding="utf-8").read())):
             names = []
@@ -87,8 +87,10 @@ def test_running_it_as_a_script_exits_cleanly():
     assert result.returncode == 0
 
 
-def test_the_launcher_script_uses_it():
-    script = open(os.path.join(ROOT, "start_app.sh"), encoding="utf-8").read()
+def test_the_launcher_scripts_use_it():
+    for name in ("start_app.sh", "start_backend.sh"):
+        assert "source scripts/python.sh" in open(os.path.join(ROOT, name), encoding="utf-8").read()
+    script = open(os.path.join(ROOT, "scripts", "python.sh"), encoding="utf-8").read()
     assert "backend/env_check.py" in script
     assert '-c "import fastapi"' not in script       # the old check, which let an incomplete environment through
 
@@ -249,7 +251,19 @@ class TestRepair:
         assert env.main(["--quiet"]) == 1 and pip.commands == []
 
     def test_both_launchers_use_it(self):
-        script = open(os.path.join(ROOT, "start_app.sh"), encoding="utf-8").read()
+        script = open(os.path.join(ROOT, "scripts", "python.sh"), encoding="utf-8").read()
         assert "--repair" in script
         launcher = open(os.path.join(ROOT, "desktop", "src-tauri", "src", "main.rs"), encoding="utf-8").read()
         assert '"--repair"' in launcher
+
+
+def test_requirements_list_exactly_what_is_imported():
+    """A package imported but not listed breaks a fresh install; one listed but not imported only slows it down."""
+    listed = set()
+    for line in open(env_check.REQUIREMENTS, encoding="utf-8"):
+        name = re.split(r"[=<>!~\[; #]", line.strip(), maxsplit=1)[0]
+        if name:
+            listed.add(env_check._normal(name))
+    imported = {env_check._normal(env_check.DISTRIBUTIONS[name]) for name in env_check.REQUIRED}
+    not_imported_by_us = {"pandas"}        # run_python offers it
+    assert listed == imported | not_imported_by_us

@@ -24,9 +24,9 @@ import tempfile
 # Every third-party package imported by app/ and backend/main.py.
 # tests/test_env_check.py fails if one is added without being listed here.
 REQUIRED = (
-    "chromadb", "ddgs", "dotenv", "fastapi", "httpx", "langchain_anthropic", "langchain_chroma",
-    "langchain_community", "langchain_core", "langchain_nomic", "langchain_ollama", "langchain_openai",
-    "langchain_text_splitters", "langgraph", "numpy", "ollama", "pydantic", "pymupdf", "starlette", "uvicorn",
+    "chromadb", "ddgs", "dotenv", "fastapi", "gpt4all", "httpx", "langchain_anthropic", "langchain_chroma",
+    "langchain_core", "langchain_ollama", "langchain_openai",
+    "langchain_text_splitters", "numpy", "ollama", "pydantic", "pymupdf", "starlette", "uvicorn",
 )
 
 
@@ -34,9 +34,9 @@ REQUIRED = (
 DISTRIBUTIONS = {
     "chromadb": "chromadb", "ddgs": "ddgs", "dotenv": "python-dotenv", "fastapi": "fastapi", "httpx": "httpx",
     "langchain_anthropic": "langchain-anthropic", "langchain_chroma": "langchain-chroma",
-    "langchain_community": "langchain-community", "langchain_core": "langchain-core",
-    "langchain_nomic": "langchain-nomic", "langchain_ollama": "langchain-ollama", "langchain_openai": "langchain-openai",
-    "langchain_text_splitters": "langchain-text-splitters", "langgraph": "langgraph", "numpy": "numpy", "ollama": "ollama",
+    "langchain_core": "langchain-core",
+    "gpt4all": "gpt4all", "langchain_ollama": "langchain-ollama", "langchain_openai": "langchain-openai",
+    "langchain_text_splitters": "langchain-text-splitters", "numpy": "numpy", "ollama": "ollama",
     "pydantic": "pydantic", "pymupdf": "PyMuPDF", "starlette": "starlette", "uvicorn": "uvicorn",
 }
 REQUIREMENTS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "requirements.txt")

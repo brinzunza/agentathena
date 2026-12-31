@@ -42,7 +42,10 @@ APPROVAL_NOTES = {
 # --- refused outright, however anyone answers ---
 
 _HARD_BLOCKS = [
-    (r"\brm\s+(-\w+\s+)*-\w*[rf]\w*\s+(-\w+\s+)*(/|~|\$HOME)(\s|[\"']|$)", "deleting your whole home folder or the whole disk"),
+    # The folder itself, with or without a trailing slash, or everything in it: ~, ~/, "$HOME"/*, /Users/me, /*
+    (r"\brm\s+(?:-[\w-]+\s+)*-\w*[rf]\w*\s+(?:-[\w-]+\s+)*[\"']?"
+     r"(?:(?:~|\$HOME|\$\{HOME\}|/Users(?:/[^/\s\"'*]+)?)[\"']?(?:/\*?)?|/\*?)[\"']?(?=[\s;&|)]|$)",
+     "deleting your whole home folder or the whole disk"),
     (r"rmtree\(\s*[\"'](/|~|/Users/?|/Users/[^/\"']+/?)[\"']", "deleting your whole home folder or the whole disk"),
     (r"\bmkfs(\.\w+)?\b|\bdiskutil\s+(erase|partition|zero)", "erasing or formatting a disk"),
     (r"\bdd\b[^\n]*\bof=/dev/", "writing straight to a disk"),

@@ -110,9 +110,10 @@ class TestWhereItApplies:
         failure = llm_errors.classify(RuntimeError(f"bad request for key {KEY}"))
         assert failure.code == "error" and KEY not in failure.message
 
-    def test_the_server_log_line_for_a_message_is_masked(self, chat_id, monkeypatch, capsys):
+    def test_the_server_log_line_for_a_message_is_masked(self, chat_id, monkeypatch, caplog):
         import main
         from fastapi.testclient import TestClient
         monkeypatch.setattr(main, "run_agent", lambda *a: iter([{"type": "complete", "response_time": 0, "steps": 0}]))
-        TestClient(main.app).post(f"/chats/{chat_id}/qa/chat/stream", json={"content": f"my key is {KEY}"})
-        assert KEY not in capsys.readouterr().out
+        with caplog.at_level("INFO"):
+            TestClient(main.app).post(f"/chats/{chat_id}/qa/chat/stream", json={"content": f"my key is {KEY}"})
+        assert "my key is" in caplog.text and KEY not in caplog.text

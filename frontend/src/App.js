@@ -7,12 +7,6 @@ import UploadQueue from './components/UploadQueue';
 import MessageList from './components/MessageList';
 import ChatInput from './components/ChatInput';
 import Terminal from './components/Terminal';
-import { readTerminalOpen, saveTerminalOpen } from './terminal';
-import { readPanelOpen, savePanelOpen } from './chatInfo';
-import { applyStepResult, settleStep } from './steps';
-import { needsTitle, watchForTitle } from './titles';
-import { openModal, closeModal, afterSearchShortcut } from './modals';
-import { UPLOADING, INTERRUPTED, CONVERTING, COMPLETED, ERROR, pollFailureOutcome } from './uploadStatus';
 import DocumentLibraryModal from './components/DocumentLibraryModal';
 import DocumentViewerModal from './components/DocumentViewerModal';
 import NewChatModal from './components/NewChatModal';
@@ -20,61 +14,47 @@ import ApiKeyModal from './components/ApiKeyModal';
 import ContextModal from './components/ContextModal';
 import SearchModal from './components/SearchModal';
 import SettingsModal from './components/SettingsModal';
+import ExperimentsModal from './components/ExperimentsModal';
 import MergeModal from './components/MergeModal';
 import ChatInfoPanel from './components/ChatInfoPanel';
 import InfoPage from './components/InfoPage';
 import SetupPage from './components/SetupPage';
 import { UploadCloudIcon } from './components/Icons';
-import { BRANCH_USAGE, CONTEXT_USAGE, RESEARCH_USAGE, parseBranchCommand, parseContextCommand, parseResearchCommand } from './commands';
+import { useConversations } from './hooks/useConversations';
+import { useUploads } from './hooks/useUploads';
+import { API_BASE, readApiError } from './api';
+import { readPanelOpen, savePanelOpen } from './chatInfo';
 import { canRedoLast, rewindLastExchange } from './chatHistory';
-import { UploadInterrupted, isAbort, uploadFiles } from './uploader';
-import { createUploadApi, sha256Hex, waitForOnline } from './uploadApi';
+import { BRANCH_USAGE, RESEARCH_USAGE, parseBranchCommand, parseContextCommand, parseResearchCommand } from './commands';
+import { runContextRequest } from './contextCommands';
+import { applyEvent, failReply, isStreaming, patchReply, patchStep, settleReply } from './conversation';
+import { openModal, closeModal, afterSearchShortcut } from './modals';
+import { streamReply } from './replyStream';
+import { readTerminalOpen, saveTerminalOpen } from './terminal';
 import { applyTheme, effectiveTheme, readSavedTheme, saveTheme, systemPrefersDark, toggledTheme } from './theme';
+import { needsTitle, watchForTitle } from './titles';
+import { isAbort } from './uploader';
 
-export const API_BASE = process.env.NODE_ENV === 'production' ? '' : 'http://localhost:8000';
+const RECONNECT_MS = 3000;
 
 const EMPTY_DB_STATUS = { exists: false, file_count: 0 };
 const EMPTY_MESSAGES = [];
-const EMPTY_UPLOAD_QUEUE = [];
 const EMPTY_EXPANDED_SOURCES = {};
-
-// Turns whatever a failed request threw into a message the user can act on,
-// plus the backend's error code when it sent one (the UI uses it to offer a
-// shortcut to the settings).
-function readApiError(error) {
-  const lostConnection =
-    (error instanceof TypeError && /fetch|network|load failed/i.test(error.message)) ||
-    error.message === 'Network Error';
-  if (lostConnection) {
-    return { message: "couldn't reach the server. make sure the backend is running.", code: 'unreachable' };
-  }
-  const detail = error.response?.data?.detail;
-  if (detail && typeof detail === 'object') return { message: detail.message, code: detail.code };
-  return { message: (typeof detail === 'string' && detail) || error.message, code: error.errorCode };
-}
-
-// Steps still marked in-progress when a message is saved never finished
-// (cancelled, or the page was left); store them as stopped so a reload
-// doesn't show them working forever.
-function settleSteps(message) {
-  return message.steps ? { ...message, steps: message.steps.map(settleStep) } : message;
-}
 
 function App() {
   const [chats, setChats] = useState([]);
   const [activeChatId, setActiveChatId] = useState(null);
   const [chatsLoaded, setChatsLoaded] = useState(false);
+  const [unreachable, setUnreachable] = useState(false);      // the chat list couldn't be fetched at startup
 
-  // Keyed by chat id, so an in-progress upload or streaming response in one
-  // chat keeps updating correctly even if the user switches to another chat
-  // before it finishes.
-  const [messagesByChat, setMessagesByChat] = useState({});
-  const [uploadQueueByChat, setUploadQueueByChat] = useState({});
+  // Keyed by chat id, so work going on in one chat keeps updating it even if the user switches to
+  // another before it finishes. Messages and uploads have hooks of their own.
   const [loadingByChat, setLoadingByChat] = useState({});
   const [dbStatusByChat, setDbStatusByChat] = useState({});
   const [expandedSourcesByChat, setExpandedSourcesByChat] = useState({});
+  const [contextUsageByChat, setContextUsageByChat] = useState({});
+  const [draftByChat, setDraftByChat] = useState({});         // what is typed but not sent
 
-  const [input, setInput] = useState('');
   // Which dialog is open: at most one, see modals.js
   const [modal, setModal] = useState(null);
   const open = (name, payload) => setModal(openModal(name, payload));
@@ -85,38 +65,55 @@ function App() {
   const showContext = modal?.name === 'context';
   const showSearch = modal?.name === 'search';
   const showAgent = modal?.name === 'agent';
+  const showExperiments = modal?.name === 'experiments';
   const showMerge = modal?.name === 'merge';
   const viewingSource = modal?.name === 'source' ? modal.payload : null;
   const [searchFocus, setSearchFocus] = useState(null);   // {chatId, index}: a message to scroll to once its chat is showing
   const [showTerminal, setShowTerminal] = useState(readTerminalOpen);
   const [showInfoPanel, setShowInfoPanel] = useState(readPanelOpen);
   const [chatConfig, setChatConfig] = useState(null);
-  const [contextUsageByChat, setContextUsageByChat] = useState({});
-  const [unfinishedByChat, setUnfinishedByChat] = useState({});
   // The explicit light / dark choice, or null to follow the system
   const [savedTheme, setSavedTheme] = useState(readSavedTheme);
   const [systemDark, setSystemDark] = useState(systemPrefersDark);
-  // How many messages a chat had when it loaded; only later ones animate in
-  const baselineRef = useRef({});
   const [apiKeyStatus, setApiKeyStatus] = useState(null);
   const [view, setView] = useState('chat'); // 'chat' | 'info' | 'setup'
 
-  const uploadIntervalsRef = useRef({});
-  // Uploads in progress, by job id: { chatId, files, controller, uploadIds } - the files stay here so an interrupted upload can resume
-  const uploadJobsRef = useRef({});
   const abortControllersRef = useRef({});
-  const pollFailuresRef = useRef({});     // failed progress checks in a row, by processing job
-  const loadedMessagesRef = useRef(new Set());
 
-  // The latest chat list, for code that runs after an await and would otherwise read a stale one
+  // The latest of these, for code that runs after an await and would otherwise read a stale one
   const chatsRef = useRef([]);
   chatsRef.current = chats;
+  const activeChatRef = useRef(null);
+  activeChatRef.current = activeChatId;
+  // Chats something is running in. A ref as well as state, so a second click in the same moment is refused.
+  const busyRef = useRef(new Set());
 
-  const messages = messagesByChat[activeChatId] || EMPTY_MESSAGES;
-  const uploadQueue = uploadQueueByChat[activeChatId] || EMPTY_UPLOAD_QUEUE;
-  const loading = loadingByChat[activeChatId] || false;
+  const conversations = useConversations();
+  const messages = conversations.messagesByChat[activeChatId] || EMPTY_MESSAGES;
+  const historyState = conversations.stateByChat[activeChatId];
+
+  // Shows a note in a chat that isn't part of the conversation with the model
+  const addNote = (chatId, role, content) => conversations.append(chatId, { role, content });
+
+  const uploads = useUploads({
+    chatId: activeChatId,
+    onNote: addNote,
+    onIndexed: (chatId) => { checkStatuses(chatId); refreshChats(); },
+  });
+
+  // A reply this page isn't receiving itself (it was reloaded meanwhile) keeps the chat busy too
+  const loading = loadingByChat[activeChatId] || isStreaming(messages);
   const dbStatus = dbStatusByChat[activeChatId] || EMPTY_DB_STATUS;
   const expandedSources = expandedSourcesByChat[activeChatId] || EMPTY_EXPANDED_SOURCES;
+  const input = draftByChat[activeChatId] || '';
+
+  const setDraft = (chatId, text) => setDraftByChat(prev => ({ ...prev, [chatId]: text }));
+
+  const setChatLoading = (chatId, value) => {
+    if (value) busyRef.current.add(chatId); else busyRef.current.delete(chatId);
+    setLoadingByChat(prev => ({ ...prev, [chatId]: value }));
+  };
+  const isBusy = (chatId) => busyRef.current.has(chatId) || isStreaming(conversations.listOf(chatId));
 
   // The active chat's config decides whether chatting needs documents (the
   // agent can answer without them) and what the input says.
@@ -145,50 +142,6 @@ function App() {
     refreshContextUsage(activeChatId);
   }, [activeChatId]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const updateMessages = (chatId, updater) => {
-    setMessagesByChat(prev => ({
-      ...prev,
-      [chatId]: typeof updater === 'function' ? updater(prev[chatId] || []) : updater
-    }));
-  };
-
-  // Persists the full message list at "settled" points only (a message
-  // finishing, not each streamed chunk) - strips the transient `streaming`
-  // flag so a reload never resumes into a stuck in-progress bubble.
-  const persistMessages = (chatId, messages) => {
-    const toSave = messages.map(({ streaming, ...rest }) => settleSteps(rest));
-    axios.put(`${API_BASE}/chats/${chatId}/messages`, { messages: toSave })
-      .catch(error => console.error('failed to persist messages:', error));
-  };
-
-  // Loads a chat's saved history the first time it becomes active. Once
-  // loaded, messagesByChat is the source of truth for the session - later
-  // switches back to this chat don't re-fetch and clobber local state.
-  const loadMessages = async (chatId) => {
-    if (loadedMessagesRef.current.has(chatId)) return;
-    loadedMessagesRef.current.add(chatId);
-    try {
-      const response = await axios.get(`${API_BASE}/chats/${chatId}/messages`);
-      const history = response.data.messages || [];
-      baselineRef.current[chatId] = history.length;
-      setMessagesByChat(prev => ({ ...prev, [chatId]: history }));
-    } catch (error) {
-      console.error('failed to load messages:', error);
-      loadedMessagesRef.current.delete(chatId);
-    }
-  };
-
-  const updateUploadQueue = (chatId, updater) => {
-    setUploadQueueByChat(prev => ({
-      ...prev,
-      [chatId]: typeof updater === 'function' ? updater(prev[chatId] || []) : updater
-    }));
-  };
-
-  const setChatLoading = (chatId, value) => {
-    setLoadingByChat(prev => ({ ...prev, [chatId]: value }));
-  };
-
   const refreshChats = async () => {
     try {
       const response = await axios.get(`${API_BASE}/chats`);
@@ -209,33 +162,36 @@ function App() {
     }
   };
 
-  // Load the chat list on mount, and open the first chat if any exist
+  // Load the chat list on mount, and open the first chat if any exist. The backend takes a few seconds
+  // to start, and is often started together with this page, so keep asking until it answers.
   useEffect(() => {
-    (async () => {
+    let stopped = false;
+    let timer = null;
+    const connect = async () => {
       const fetched = await refreshChats();
-      if (fetched && fetched.length > 0) {
-        setActiveChatId(fetched[0].id);
-        checkStatuses(fetched[0].id);
-        loadMessages(fetched[0].id);
+      if (stopped) return;
+      if (!fetched) {
+        setUnreachable(true);
+        timer = setTimeout(connect, RECONNECT_MS);
+        return;
       }
+      setUnreachable(false);
+      if (fetched.length > 0) openChat(fetched[0].id);
       setChatsLoaded(true);
-    })();
-    refreshApiKeyStatus();
+      refreshApiKeyStatus();
+    };
+    connect();
+    return () => {
+      stopped = true;
+      clearTimeout(timer);
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Cleanup upload polling and in-flight chat requests on unmount
-  useEffect(() => {
-    return () => {
-      // eslint-disable-next-line react-hooks/exhaustive-deps
-      Object.values(uploadJobsRef.current).forEach(job => job.controller?.abort());
-      Object.values(uploadIntervalsRef.current).forEach(interval => {
-        clearInterval(interval);
-      });
-      Object.values(abortControllersRef.current).forEach(controller => {
-        controller.abort();
-      });
-    };
+  // Stop in-flight chat requests on unmount
+  useEffect(() => () => {
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    Object.values(abortControllersRef.current).forEach(controller => controller.abort());
   }, []);
 
   const checkStatuses = async (chatId) => {
@@ -247,12 +203,16 @@ function App() {
     }
   };
 
-  const switchChat = (chatId) => {
+  const openChat = (chatId) => {
     setActiveChatId(chatId);
+    checkStatuses(chatId);
+    conversations.load(chatId);
+  };
+
+  const switchChat = (chatId) => {
     close('library', 'context', 'merge', 'source');
     setView('chat');
-    checkStatuses(chatId);
-    loadMessages(chatId);
+    openChat(chatId);
   };
 
   // Opening a search hit: the chat, and the matching message when the hit was one
@@ -276,6 +236,17 @@ function App() {
     return () => document.removeEventListener('keydown', onKeyDown);
   }, []);
 
+  // A file dropped beside the drop area would make the browser open it in place of this page
+  useEffect(() => {
+    const ignore = (e) => { if (!e.defaultPrevented) e.preventDefault(); };
+    window.addEventListener('dragover', ignore);
+    window.addEventListener('drop', ignore);
+    return () => {
+      window.removeEventListener('dragover', ignore);
+      window.removeEventListener('drop', ignore);
+    };
+  }, []);
+
   useEffect(() => { saveTerminalOpen(showTerminal); }, [showTerminal]);
   useEffect(() => { savePanelOpen(showInfoPanel); }, [showInfoPanel]);
 
@@ -287,29 +258,25 @@ function App() {
     close('newChat');
   };
 
-  // Drops everything the page remembers about a chat that no longer exists
+  // Drops everything the page remembers about a chat that no longer exists, and stops what it was doing for it
   const forgetChat = (chatId) => {
-    [setMessagesByChat, setUploadQueueByChat, setLoadingByChat, setDbStatusByChat, setExpandedSourcesByChat].forEach(setter => {
+    conversations.forget(chatId);
+    uploads.forget(chatId);
+    abortControllersRef.current[chatId]?.abort();
+    busyRef.current.delete(chatId);
+    [setLoadingByChat, setDbStatusByChat, setExpandedSourcesByChat, setContextUsageByChat, setDraftByChat].forEach(setter => {
       setter(prev => {
         const next = { ...prev };
         delete next[chatId];
         return next;
       });
     });
-    loadedMessagesRef.current.delete(chatId);
-    delete baselineRef.current[chatId];
   };
-
-  // Shows a note in a chat that isn't part of the conversation with the model
-  const addNote = (chatId, role, content) => updateMessages(chatId, prev => {
-    const next = [...prev, { role, content }];
-    persistMessages(chatId, next);
-    return next;
-  });
 
   // Forks a chat. Branching at a message (atIndex) keeps the messages up to it; otherwise all of them.
   const handleBranch = async (chatId, atIndex = null, name = null) => {
     try {
+      await conversations.flush(chatId);       // the server branches from what it has saved
       const { data } = await axios.post(`${API_BASE}/chats/${chatId}/branch`, { name: name || null, at_index: atIndex });
       setChats(prev => [...prev, data]);
       switchChat(data.id);
@@ -321,23 +288,24 @@ function App() {
   const handleRename = async (chatId, name) => {
     try {
       const { data } = await axios.patch(`${API_BASE}/chats/${chatId}`, { name });
-      setChats(prev => prev.map(c => (c.id === chatId ? { ...c, name: data.name } : c)));
+      setChats(prev => prev.map(c => (c.id === chatId ? { ...c, ...data } : c)));
     } catch (error) {
-      console.error('failed to rename chat:', error);
+      addNote(chatId, 'error', `the chat wasn't renamed: ${readApiError(error).message}`);
     }
   };
 
   // Merges the open branch into its parent; throws so the merge dialog can show why it failed
   const handleMerge = async (request) => {
     const branchId = activeChatId;
+    const knownParent = chatsRef.current.find(c => c.id === branchId)?.parent_id;
+    // A save still on its way would overwrite the merged list with the one from before
+    await Promise.all([conversations.flush(branchId), conversations.flush(knownParent)]);
     const { data } = await axios.post(`${API_BASE}/chats/${branchId}/merge`, request);
     const parentId = data.parent_id;
 
     // The server changed the parent's messages, so the page takes the merged list rather than
     // saving its own copy over it. Only what was added animates in.
-    loadedMessagesRef.current.add(parentId);
-    baselineRef.current[parentId] = request.mode === 'replace' ? data.messages.length : data.messages.length - data.added;
-    setMessagesByChat(prev => ({ ...prev, [parentId]: data.messages }));
+    conversations.adopt(parentId, data.messages, request.mode === 'replace' ? 0 : data.added);
     if (data.deleted) forgetChat(branchId);
 
     close('merge');
@@ -347,19 +315,21 @@ function App() {
   };
 
   const handleDeleteChat = async (chatId) => {
-    const remaining = chats.filter(c => c.id !== chatId);
     try {
       await axios.delete(`${API_BASE}/chats/${chatId}`);
     } catch (error) {
-      console.error('failed to delete chat:', error);
-      return;
+      if (error.response?.status !== 404) {      // 404: it was already gone, deleted from another window
+        addNote(chatId, 'error', `the chat wasn't deleted: ${readApiError(error).message}`);
+        return;
+      }
     }
 
+    const remaining = chatsRef.current.filter(c => c.id !== chatId);
     setChats(remaining);
     forgetChat(chatId);
     refreshChats();      // its branches moved up to its own parent
 
-    if (activeChatId === chatId) {
+    if (activeChatRef.current === chatId) {
       if (remaining.length > 0) {
         switchChat(remaining[0].id);
       } else {
@@ -368,311 +338,31 @@ function App() {
     }
   };
 
-  const pollUploadStatus = async (chatId, uploadId) => {
-    try {
-      const response = await axios.get(`${API_BASE}/documents/upload/status/${uploadId}`);
-      const status = response.data;
-
-      updateUploadQueue(chatId, prev => prev.map(upload =>
-        upload.uploadId === uploadId
-          ? {
-              ...upload,
-              progress: status.progress,
-              status: status.status,
-              message: status.message,
-              currentFile: status.current_file,
-              totalFiles: status.total_files,
-              processedFiles: status.processed_files
-            }
-          : upload
-      ));
-
-      pollFailuresRef.current[uploadId] = 0;
-      if (status.status === COMPLETED) {
-        if (uploadIntervalsRef.current[uploadId]) {
-          clearInterval(uploadIntervalsRef.current[uploadId]);
-          delete uploadIntervalsRef.current[uploadId];
-        }
-        updateMessages(chatId, prev => {
-          const next = [...prev, {
-            role: 'system',
-            content: `Successfully processed ${status.total_files} document${status.total_files === 1 ? '' : 's'}`
-          }];
-          persistMessages(chatId, next);
-          return next;
-        });
-        checkStatuses(chatId);
-        refreshChats();
-
-        setTimeout(() => {
-          updateUploadQueue(chatId, prev => prev.filter(u => u.uploadId !== uploadId));
-        }, 3000);
-      } else if (status.status === ERROR) {
-        if (uploadIntervalsRef.current[uploadId]) {
-          clearInterval(uploadIntervalsRef.current[uploadId]);
-          delete uploadIntervalsRef.current[uploadId];
-        }
-        updateMessages(chatId, prev => {
-          const next = [...prev, {
-            role: 'error',
-            content: `upload failed: ${status.message}`
-          }];
-          persistMessages(chatId, next);
-          return next;
-        });
-
-        setTimeout(() => {
-          updateUploadQueue(chatId, prev => prev.filter(u => u.uploadId !== uploadId));
-        }, 5000);
-      }
-    } catch (error) {
-      console.error('failed to poll upload status:', error);
-      const failures = (pollFailuresRef.current[uploadId] || 0) + 1;
-      pollFailuresRef.current[uploadId] = failures;
-      const { giveUp, message } = pollFailureOutcome(error, failures);
-      if (!giveUp) return;      // a dropped connection: the next tick asks again
-
-      if (uploadIntervalsRef.current[uploadId]) {
-        clearInterval(uploadIntervalsRef.current[uploadId]);
-        delete uploadIntervalsRef.current[uploadId];
-      }
-      delete pollFailuresRef.current[uploadId];
-      // Say so: the row used to just vanish, which looked like success
-      postUploadError(chatId, message);
-      setTimeout(() => {
-        updateUploadQueue(chatId, prev => prev.filter(u => u.uploadId !== uploadId));
-      }, 3000);
-    }
-  };
-
-  // Uploads the server is holding part of (a closed tab, a crash), so they can be continued
-  const refreshUnfinished = async (chatId) => {
-    if (!chatId) return;
-    try {
-      const list = await createUploadApi(API_BASE, chatId).listUnfinished();
-      setUnfinishedByChat(prev => ({ ...prev, [chatId]: list }));
-    } catch (error) {
-      console.error('failed to list unfinished uploads:', error);
-    }
-  };
-
-  useEffect(() => {
-    refreshUnfinished(activeChatId);
-  }, [activeChatId]); // eslint-disable-line react-hooks/exhaustive-deps
-
-  const postUploadError = (chatId, content) => {
-    updateMessages(chatId, prev => {
-      const next = [...prev, { role: 'error', content }];
-      persistMessages(chatId, next);
-      return next;
-    });
-  };
-
-  // Sends a job's files in chunks, then hands them to the server to process.
-  // Safe to call again on the same job: whatever the server already holds is
-  // not sent twice, which is what "resume" is.
-  const runUpload = async (chatId, jobId) => {
-    const job = uploadJobsRef.current[jobId];
-    if (!job) return;
-    const controller = new AbortController();
-    job.controller = controller;
-
-    const patch = (changes) => updateUploadQueue(chatId, prev => prev.map(upload =>
-      upload.uploadId === jobId ? { ...upload, ...changes } : upload
-    ));
-    const api = createUploadApi(API_BASE, chatId);
-    let lastPercent = 0;
-    patch({ status: UPLOADING, message: 'uploading', error: null });
-
-    try {
-      const uploadIds = await uploadFiles(job.files, {
-        api,
-        signal: controller.signal,
-        hashChunk: sha256Hex,
-        waitForOnline,
-        onSession: (id) => job.uploadIds.add(id),
-        onRetry: ({ attempt, retries }) => patch({ message: `connection problem. retrying (${attempt}/${retries})...` }),
-        onProgress: (p) => {
-          lastPercent = p.total ? Math.floor((p.loaded * 100) / p.total) : 0;
-          patch({
-            status: UPLOADING,
-            progress: lastPercent,
-            bytesLoaded: p.loaded,
-            bytesTotal: p.total,
-            fileName: p.fileName,
-            fileIndex: p.fileIndex,
-            fileCount: p.fileCount,
-            message: p.resumedFrom > 0 && p.loaded === p.resumedFrom ? `resuming from ${lastPercent}%` : 'uploading',
-          });
-        },
-      });
-
-      // Every byte is stored. Processing (conversion, indexing) is tracked by the server.
-      const { upload_id: batchId } = await api.process(uploadIds);
-      delete uploadJobsRef.current[jobId];
-      updateUploadQueue(chatId, prev => prev.map(upload =>
-        upload.uploadId === jobId
-          ? { ...upload, uploadId: batchId, status: CONVERTING, progress: 0, message: 'queued for processing',
-              currentFile: null, processedFiles: 0 }
-          : upload
-      ));
-      uploadIntervalsRef.current[batchId] = setInterval(() => pollUploadStatus(chatId, batchId), 500);
-      pollUploadStatus(chatId, batchId);
-      refreshUnfinished(chatId);
-    } catch (error) {
-      if (isAbort(error)) return;
-
-      // Trouble that waiting won't fix and that the stored data can't recover from:
-      // a connection that never came back, or an upload the server lost track of
-      const recoverable = error instanceof UploadInterrupted || [404, 409, undefined].includes(error.status);
-      if (recoverable && uploadJobsRef.current[jobId]) {
-        patch({
-          status: INTERRUPTED,
-          message: `upload interrupted at ${lastPercent}%`,
-          error: error.message,
-        });
-        return;
-      }
-
-      // The server refused the file (not a PDF, too big...): nothing to resume
-      delete uploadJobsRef.current[jobId];
-      await Promise.all([...job.uploadIds].map(id => api.abort(id).catch(() => {})));
-      updateUploadQueue(chatId, prev => prev.filter(u => u.uploadId !== jobId));
-      postUploadError(chatId, `upload failed: ${error.message}`);
-      refreshUnfinished(chatId);
-    }
-  };
-
-  const handleFileUpload = async (files) => {
-    const chatId = activeChatId;
-    if (!chatId || !files || files.length === 0) return;
-
-    const all = Array.from(files);
-    const pdfs = all.filter(file => file.name.toLowerCase().endsWith('.pdf'));
-    const skipped = all.filter(file => !pdfs.includes(file)).map(file => file.name);
-    if (skipped.length > 0) postUploadError(chatId, `only pdf files can be uploaded: ${skipped.join(', ')}`);
-
-    // The same file dropped twice while it's still going up would be two writers on one upload
-    const inFlight = Object.values(uploadJobsRef.current)
-      .filter(job => job.chatId === chatId)
-      .flatMap(job => job.files);
-    const fresh = pdfs.filter(file => !inFlight.some(
-      other => other.name === file.name && other.size === file.size && other.lastModified === file.lastModified
-    ));
-    if (fresh.length === 0) return;
-
-    const jobId = `job-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-    uploadJobsRef.current[jobId] = { chatId, files: fresh, controller: null, uploadIds: new Set() };
-    updateUploadQueue(chatId, prev => [...prev, {
-      uploadId: jobId,
-      progress: 0,
-      status: UPLOADING,
-      message: 'uploading',
-      currentFile: null,
-      totalFiles: fresh.length,
-      processedFiles: 0,
-      fileName: fresh[0].name,
-      fileIndex: 0,
-      fileCount: fresh.length,
-      bytesLoaded: 0,
-      bytesTotal: fresh.reduce((sum, file) => sum + file.size, 0),
-      error: null
-    }]);
-
-    await runUpload(chatId, jobId);
-  };
-
-  const resumeUpload = (jobId) => {
-    const job = uploadJobsRef.current[jobId];
-    if (job) runUpload(job.chatId, jobId);
-  };
-
-  // Stops an upload and throws away what the server stored of it
-  const cancelUpload = async (jobId) => {
-    const job = uploadJobsRef.current[jobId];
-    if (!job) return;
-    job.controller?.abort();
-    delete uploadJobsRef.current[jobId];
-    updateUploadQueue(job.chatId, prev => prev.filter(u => u.uploadId !== jobId));
-    const api = createUploadApi(API_BASE, job.chatId);
-    await Promise.all([...job.uploadIds].map(id => api.abort(id).catch(() => {})));
-    refreshUnfinished(job.chatId);
-  };
-
-  const discardUnfinished = async (uploadId) => {
-    const chatId = activeChatId;
-    try {
-      await createUploadApi(API_BASE, chatId).abort(uploadId);
-    } catch (error) {
-      console.error('failed to discard the upload:', error);
-    }
-    refreshUnfinished(chatId);
-  };
-
   // Runs a /context slash command. These never reach the model or the
   // context itself: the command is echoed as a user message, and the
   // outcome comes back as a system message.
   const runContextCommand = async (chatId, command, rawInput) => {
     if (command.type === 'open') {
       open('context');
-      setInput('');
       return;
     }
 
-    updateMessages(chatId, prev => [...prev, { role: 'user', content: rawInput.trim() }]);
+    conversations.update(chatId, prev => [...prev, { role: 'user', content: rawInput.trim() }]);
     setChatLoading(chatId, true);
-    setInput('');
-
-    let result;
-    let failure = null;
+    let outcome;
     try {
-      if (command.type === 'compact') {
-        const { data } = await axios.post(`${API_BASE}/chats/${chatId}/context/compact`, { focus: command.focus || '' });
-        result = data.before === 0
-          ? 'context is already empty'
-          : `context compacted: ${data.before} ${data.before === 1 ? 'entry' : 'entries'} → ${data.after}`;
-      } else if (command.type === 'keep') {
-        const { data } = await axios.post(`${API_BASE}/chats/${chatId}/context/keep`, { topic: command.topic });
-        if (data.before === 0) {
-          result = 'context is already empty';
-        } else if (data.kept === 0) {
-          result = `nothing in the context was about "${command.topic}", so it is now empty`;
-        } else {
-          result = `context narrowed to "${command.topic}": ${data.before} ${data.before === 1 ? 'entry' : 'entries'} → ${data.after}`;
-        }
-      } else if (command.type === 'forget') {
-        const { data } = await axios.post(`${API_BASE}/chats/${chatId}/context/forget`, { topic: command.topic });
-        if (data.before === 0) {
-          result = 'context is already empty';
-        } else if (data.removed === 0) {
-          result = `nothing in the context was about "${command.topic}"`;
-        } else {
-          result = `removed what the context said about "${command.topic}": ${data.before} ${data.before === 1 ? 'entry' : 'entries'} → ${data.after}`;
-        }
-      } else if (command.type === 'clear') {
-        await axios.delete(`${API_BASE}/chats/${chatId}/context`);
-        result = 'context cleared';
-      } else {
-        result = CONTEXT_USAGE;
-      }
+      outcome = { role: 'system', content: await runContextRequest(chatId, command) };
     } catch (error) {
-      failure = readApiError(error);
+      const { message, code } = readApiError(error);
+      outcome = { role: 'error', content: message, code };
     }
-
-    updateMessages(chatId, prev => {
-      const next = [...prev, failure
-        ? { role: 'error', content: failure.message, code: failure.code }
-        : { role: 'system', content: result }];
-      persistMessages(chatId, next);
-      return next;
-    });
+    conversations.append(chatId, outcome);
     setChatLoading(chatId, false);
     refreshContextUsage(chatId);
   };
 
   const runResearchCommand = async (chatId, command, rawInput) => {
-    updateMessages(chatId, prev => [...prev, { role: 'user', content: rawInput.trim() }]);
-    setInput('');
+    conversations.update(chatId, prev => [...prev, { role: 'user', content: rawInput.trim() }]);
 
     let added;
     if (!command.topic) {
@@ -685,25 +375,26 @@ function App() {
         added = { role: 'error', content: readApiError(error).message };
       }
     }
-    updateMessages(chatId, prev => {
-      const next = [...prev, added];
-      persistMessages(chatId, next);
-      return next;
-    });
+    conversations.append(chatId, added);
+  };
+
+  const runBranchCommand = async (chatId, command) => {
+    if (command.type === 'branch') {
+      await handleBranch(chatId, null, command.name);
+    } else if (chatsRef.current.find(c => c.id === chatId)?.parent_id) {
+      open('merge');
+    } else {
+      addNote(chatId, 'system', `this chat isn't a branch, so there is nothing to merge into. ${BRANCH_USAGE}`);
+    }
   };
 
   // The user's answer to "athena wants to run this code"
   const handlePermission = async (stepId, requestId, approve, scope = 'once') => {
     const chatId = activeChatId;
-    const setState = (state) => updateMessages(chatId, prev => prev.map(message => (
-      message.steps ? {
-        ...message,
-        steps: message.steps.map(step => (
-          step.id === stepId && step.permission?.id === requestId
-            ? { ...step, permission: { ...step.permission, state } }
-            : step
-        )),
-      } : message
+    const setState = (state) => conversations.update(chatId, prev => prev.map(message => (
+      message.steps ? patchStep(message, stepId, step => (
+        step.permission?.id === requestId ? { ...step, permission: { ...step.permission, state } } : step
+      )) : message
     )));
     setState(approve ? 'approved' : 'denied');
     try {
@@ -713,225 +404,84 @@ function App() {
     }
   };
 
-  const sendMessage = async (chatId, text) => {
-    if (!chatId || !text.trim() || loadingByChat[chatId]) return;
-
-    const command = parseContextCommand(text);
-    if (command) {
-      await runContextCommand(chatId, command, text);
-      return;
-    }
-
-    const research = parseResearchCommand(text);
-    if (research) {
-      await runResearchCommand(chatId, research, text);
-      return;
-    }
-
-    const branchCommand = parseBranchCommand(text);
-    if (branchCommand) {
-      setInput('');
-      if (branchCommand.type === 'branch') {
-        await handleBranch(chatId, null, branchCommand.name);
-      } else if (chats.find(c => c.id === chatId)?.parent_id) {
-        open('merge');
-      } else {
-        addNote(chatId, 'system', `this chat isn't a branch, so there is nothing to merge into. ${BRANCH_USAGE}`);
-      }
-      return;
-    }
-
-    const currentInput = text;
-    setInput('');
-
-    const userMessage = { role: 'user', content: currentInput };
-    updateMessages(chatId, prev => [...prev, userMessage]);
+  // Sends a question to the model and shows the reply as it is written
+  const ask = async (chatId, question) => {
     setChatLoading(chatId, true);
-
-    const assistantMessage = {
-      role: 'assistant',
-      content: '',
-      sources: null,
-      response_time: null,
-      streaming: true
-    };
-    updateMessages(chatId, prev => [...prev, assistantMessage]);
-
+    conversations.update(chatId, prev => [
+      ...prev,
+      { role: 'user', content: question },
+      { role: 'assistant', content: '', sources: null, response_time: null, streaming: true },
+    ]);
     const controller = new AbortController();
     abortControllersRef.current[chatId] = controller;
-    // Once the server says it has started, it saves the question and the reply itself, as they happen.
-    // Until then (a request that failed outright) the browser saves what it shows.
+
+    // Once the server says it has started, it saves the question and the reply itself, as they happen, and a
+    // save from here would get in its way. Until then (a request that failed outright) the browser saves what it shows.
     let serverSaves = false;
-    const saveUnlessServerDid = (list) => { if (!serverSaves) persistMessages(chatId, list); };
-
+    await conversations.flush(chatId);
+    conversations.hold(chatId);
     try {
-      // The server owns each chat's conversation context (editable via
-      // /context), so only the new message is sent.
-      const response = await fetch(`${API_BASE}/chats/${chatId}/qa/chat/stream`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
+      // The server owns each chat's conversation context (editable via /context), so only the new message is sent
+      await streamReply(`${API_BASE}/chats/${chatId}/qa/chat/stream`, question, {
+        signal: controller.signal,
+        onEvent: (event) => {
+          if (event.type === 'started') {
+            serverSaves = true;
+          } else if (event.type === 'complete') {
+            conversations.update(chatId, prev => settleReply(prev, { response_time: event.response_time }));
+          } else {
+            conversations.update(chatId, prev => patchReply(prev, reply => applyEvent(reply, event)));
+          }
         },
-        body: JSON.stringify({ content: currentInput }),
-        signal: controller.signal
       });
-
-      if (!response.ok) {
-        let detail;
-        try { detail = (await response.json()).detail; } catch (_) { /* no readable body */ }
-        throw new Error(typeof detail === 'string' && detail ? detail : `the server returned an error (${response.status})`);
-      }
-
-      const reader = response.body.getReader();
-      const decoder = new TextDecoder();
-      let accumulatedContent = '';
-      let completed = false;
-      let buffer = '';
-
-      // Updates the reply bubble that's currently streaming in
-      const patchReply = (patch) => updateMessages(chatId, prev => {
-        const last = prev[prev.length - 1];
-        if (!last || last.role !== 'assistant' || !last.streaming) return prev;
-        const next = [...prev];
-        next[next.length - 1] = typeof patch === 'function' ? patch(last) : { ...last, ...patch };
-        return next;
-      });
-      const patchStep = (stepId, patch) => patchReply(message => ({
-        ...message,
-        steps: (message.steps || []).map(step => (step.id === stepId ? { ...step, ...patch } : step)),
-      }));
-
-      const handleEvent = (data) => {
-        if (data.type === 'started') {
-          serverSaves = true;
-        } else if (data.type === 'chunk' && data.content) {
-          accumulatedContent += data.content;
-          patchReply({ content: accumulatedContent });
-        } else if (data.type === 'reset') {
-          // What streamed so far was the agent thinking aloud before using a
-          // tool, not the answer
-          accumulatedContent = '';
-          patchReply({ content: '' });
-        } else if (data.type === 'step') {
-          patchReply(message => ({
-            ...message,
-            steps: [...(message.steps || []), {
-              id: data.id, tool: data.tool, args: data.args, thought: data.thought, status: 'running'
-            }],
-          }));
-        } else if (data.type === 'step_result') {
-          patchReply(message => ({
-            ...message,
-            steps: (message.steps || []).map(step => (step.id === data.id ? applyStepResult(step, data) : step)),
-          }));
-        } else if (data.type === 'files') {
-          patchReply({ files: data.files });      // every event carries the whole list so far
-        } else if (data.type === 'permission_request') {
-          patchStep(data.step, { permission: { id: data.id, code: data.code, kind: data.kind || 'code', state: 'pending', can_remember: data.can_remember !== false } });
-        } else if (data.type === 'permission_decided') {
-          // The answer as the server recorded it (this page sets its own state when you click; this covers any other way)
-          patchReply(message => ({
-            ...message,
-            steps: (message.steps || []).map(step => (
-              step.id === data.step && step.permission?.id === data.id
-                ? { ...step, permission: { ...step.permission, state: data.state } }
-                : step
-            )),
-          }));
-        } else if (data.type === 'trace') {
-          patchReply({ trace: data.trace });      // how the reply was made, shown under it (components/TurnTrace.js)
-        } else if (data.type === 'notice') {
-          patchReply(message => ({
-            ...message,
-            notice: !message.notice ? data.message : message.notice.includes(data.message) ? message.notice : `${message.notice} ${data.message}`,
-          }));
-        } else if (data.type === 'sources' && data.content) {
-          patchReply({ sources: data.content });
-        } else if (data.type === 'complete') {
-          completed = true;
-          updateMessages(chatId, prev => {
-            const newMessages = [...prev];
-            const lastMessage = newMessages[newMessages.length - 1];
-            if (lastMessage.role === 'assistant' && lastMessage.streaming) {
-              newMessages[newMessages.length - 1] = {
-                ...lastMessage,
-                streaming: false,
-                response_time: data.response_time,
-                content: accumulatedContent,
-              };
-            }
-            saveUnlessServerDid(newMessages);
-            return newMessages;
-          });
-        } else if (data.type === 'error') {
-          throw Object.assign(new Error(data.message), { errorCode: data.code });
-        }
-      };
-
-      while (!completed) {
-        const { done, value } = await reader.read();
-        if (done) break;
-
-        // A network chunk can end mid-line; hold the unfinished tail until
-        // the rest of it arrives.
-        buffer += decoder.decode(value, { stream: true });
-        const lines = buffer.split('\n');
-        buffer = lines.pop();
-
-        for (const line of lines) {
-          if (!line.startsWith('data: ') || line.trim().length <= 6) continue;
-          let data;
-          try {
-            data = JSON.parse(line.slice(6));
-          } catch (parseError) {
-            console.warn('Failed to parse SSE data:', line, parseError);
-            continue;
-          }
-          // Not inside the try: the error event throws, and has to reach the
-          // outer handler or the reply bubble is left blinking forever.
-          handleEvent(data);
-          if (completed) break;
-        }
-      }
-      if (!completed) {
-        throw new Error('the response ended before it finished. please try again.');
-      }
     } catch (error) {
-      if (error.name === 'AbortError') {
-        // Cancelled by the user - keep whatever content already streamed in,
-        // just stop treating it as in-progress.
-        updateMessages(chatId, prev => {
-          const newMessages = [...prev];
-          const lastMessage = newMessages[newMessages.length - 1];
-          if (lastMessage?.role === 'assistant' && lastMessage.streaming) {
-            newMessages[newMessages.length - 1] = settleSteps({ ...lastMessage, streaming: false });
-          }
-          saveUnlessServerDid(newMessages);
-          return newMessages;
-        });
+      if (isAbort(error)) {
+        // Stopped by the user: keep whatever already streamed in, just stop treating it as in progress
+        conversations.update(chatId, prev => settleReply(prev));
       } else {
-        const { message: failure, code } = readApiError(error);
-        updateMessages(chatId, prev => {
-          // Drop the empty bubble the reply was streaming into
-          const newMessages = prev.slice(0, -1);
-          const next = [...newMessages, { role: 'error', content: failure, code }];
-          saveUnlessServerDid(next);
-          return next;
-        });
+        const { message, code } = readApiError(error);
+        conversations.update(chatId, prev => failReply(prev, { role: 'error', content: message, code }));
       }
     }
+    if (conversations.isForgotten(chatId)) return;      // deleted while it was answering
 
     delete abortControllersRef.current[chatId];
+    conversations.release(chatId);
+    if (!serverSaves) conversations.save(chatId);
     setChatLoading(chatId, false);
     refreshContextUsage(chatId);
     // A chat started without a name is named by the server once this reply is done
     if (needsTitle(chatsRef.current, chatId)) watchForTitle(chatId, refreshChats);
   };
 
+  const canSend = (chatId, text) => (
+    !!chatId && text.trim() !== '' && !isBusy(chatId) && conversations.isReady(chatId)
+  );
+
+  // Sends what was typed: a command to where it belongs, anything else to the model
+  const sendMessage = async (chatId, text) => {
+    if (!canSend(chatId, text)) return;
+    const command = parseContextCommand(text);
+    if (command) return runContextCommand(chatId, command, text);
+    const research = parseResearchCommand(text);
+    if (research) return runResearchCommand(chatId, research, text);
+    const branch = parseBranchCommand(text);
+    if (branch) return runBranchCommand(chatId, branch);
+    return ask(chatId, text);
+  };
+
   const handleSubmit = (e) => {
     e.preventDefault();
-    return sendMessage(activeChatId, input);
+    if (!canSend(activeChatId, input)) return;
+    setDraft(activeChatId, '');
+    sendMessage(activeChatId, input);
   };
+
+  // Which replies have their sources open is remembered by position, so it goes with the messages it was about
+  const forgetExpandedFrom = (chatId, index) => setExpandedSourcesByChat(prev => ({
+    ...prev,
+    [chatId]: Object.fromEntries(Object.entries(prev[chatId] || {}).filter(([at]) => Number(at) < index)),
+  }));
 
   // Rewinds to before the last question, then either asks it again
   // ("regenerate") or puts it back in the box to change ("edit"). The model's
@@ -939,20 +489,23 @@ function App() {
   // alongside the new one.
   const redoLastExchange = async (mode) => {
     const chatId = activeChatId;
-    if (!chatId || loadingByChat[chatId]) return;
-    const rewound = rewindLastExchange(messagesByChat[chatId] || []);
+    if (!chatId || isBusy(chatId)) return;
+    const rewound = rewindLastExchange(conversations.listOf(chatId));
     if (!rewound) return;
 
-    updateMessages(chatId, rewound.kept);
-    persistMessages(chatId, rewound.kept);
+    setChatLoading(chatId, true);
+    conversations.update(chatId, () => rewound.kept);
+    conversations.save(chatId);
+    forgetExpandedFrom(chatId, rewound.kept.length);
     try {
       await axios.post(`${API_BASE}/chats/${chatId}/context/undo`, { question: rewound.text });
     } catch (error) {
       console.error('failed to undo the remembered exchange:', error);
     }
+    setChatLoading(chatId, false);
 
     if (mode === 'edit') {
-      setInput(rewound.text);
+      setDraft(chatId, rewound.text);
       setTimeout(() => document.querySelector('.chat-input')?.focus(), 0);
       return;
     }
@@ -962,50 +515,40 @@ function App() {
   const handleCancelResponse = () => {
     if (!activeChatId) return;
     abortControllersRef.current[activeChatId]?.abort();
+    conversations.abandonReply(activeChatId);
+  };
+
+  // The model's context is what it remembers of the conversation, so it goes when the conversation does
+  const forgetContext = async (chatId) => {
+    try {
+      await axios.delete(`${API_BASE}/chats/${chatId}/context`);
+    } catch (error) {
+      console.error('failed to clear context:', error);
+    }
+    refreshContextUsage(chatId);
   };
 
   const clearChat = () => {
     if (!activeChatId) return;
-    updateMessages(activeChatId, []);
-    persistMessages(activeChatId, []);
-    baselineRef.current[activeChatId] = 0;
-    // The model's context is what it remembers of this conversation, so
-    // clearing the conversation clears that too.
-    axios.delete(`${API_BASE}/chats/${activeChatId}/context`)
-      .catch(error => console.error('failed to clear context:', error));
+    conversations.restart(activeChatId);
+    forgetExpandedFrom(activeChatId, 0);
+    forgetContext(activeChatId);
   };
 
   const resetDatabase = async () => {
     const chatId = activeChatId;
-    if (!chatId) return;
-
-    (uploadQueueByChat[chatId] || []).forEach(upload => {
-      if (uploadIntervalsRef.current[upload.uploadId]) {
-        clearInterval(uploadIntervalsRef.current[upload.uploadId]);
-        delete uploadIntervalsRef.current[upload.uploadId];
-      }
-    });
-    updateUploadQueue(chatId, []);
+    if (!chatId || isBusy(chatId)) return;
 
     setChatLoading(chatId, true);
     try {
-      await axios.post(`${API_BASE}/chats/${chatId}/database/reset`, {}, {
-        timeout: 10000
-      });
-      const resetMessage = [{ role: 'system', content: 'Database reset successfully' }];
-      updateMessages(chatId, resetMessage);
-      persistMessages(chatId, resetMessage);
+      await axios.post(`${API_BASE}/chats/${chatId}/database/reset`, {});
+      conversations.restart(chatId, [{ role: 'system', content: 'Database reset successfully' }]);
+      forgetExpandedFrom(chatId, 0);
+      forgetContext(chatId);
       checkStatuses(chatId);
       refreshChats();
     } catch (error) {
-      const errorMsg = error.code === 'ECONNABORTED'
-        ? 'reset timed out - please try again'
-        : `reset failed: ${readApiError(error).message}`;
-      updateMessages(chatId, prev => {
-        const next = [...prev, { role: 'error', content: errorMsg }];
-        persistMessages(chatId, next);
-        return next;
-      });
+      addNote(chatId, 'error', `reset failed: ${readApiError(error).message}`);
     }
     setChatLoading(chatId, false);
   };
@@ -1017,12 +560,6 @@ function App() {
       [activeChatId]: { ...(prev[activeChatId] || {}), [index]: !(prev[activeChatId] || {})[index] }
     }));
   };
-
-  // Unfinished uploads the user can continue, minus the ones this page is already handling
-  const handledIds = new Set(
-    Object.values(uploadJobsRef.current).filter(job => job.chatId === activeChatId).flatMap(job => [...job.uploadIds])
-  );
-  const unfinished = (unfinishedByChat[activeChatId] || []).filter(item => !handledIds.has(item.upload_id));
 
   const agentEnabled = !!chatConfig?.agent_enabled;
 
@@ -1045,6 +582,18 @@ function App() {
   const parentChat = activeChat?.parent_id ? chats.find(c => c.id === activeChat.parent_id) : null;
   const canChat = !!activeChatId && (dbStatus.exists || agentEnabled);
 
+  const uploadQueue = (
+    <UploadQueue
+      uploadQueue={uploads.queue}
+      unfinished={uploads.unfinished}
+      onPause={uploads.pause}
+      onResume={uploads.resume}
+      onCancel={uploads.cancel}
+      onPickFiles={uploads.upload}
+      onDiscardUnfinished={uploads.discard}
+    />
+  );
+
   const renderChatView = () => (
     <>
       <div className="subtitle">
@@ -1053,7 +602,22 @@ function App() {
           : 'ask questions grounded in your uploaded pdfs'}
       </div>
 
-      {!chatsLoaded ? null : !activeChatId ? (
+      {historyState === 'failed' && (
+        <div className="load-error" role="alert">
+          this chat's messages couldn't be loaded. they are still saved.
+          <button type="button" className="error-action" onClick={() => conversations.load(activeChatId)}>try again</button>
+        </div>
+      )}
+
+      {unreachable ? (
+        <div className="empty-state" role="status">
+          <h2>waiting for the <em className="serif">backend</em></h2>
+          <p>
+            athena can't reach its backend yet. it may still be starting; if it isn't running, start it
+            with <code>./start_app.sh</code>. this page connects by itself.
+          </p>
+        </div>
+      ) : !chatsLoaded ? null : !activeChatId ? (
         <div className="empty-state">
           <div className="empty-state-icon">
             <UploadCloudIcon size={22} />
@@ -1071,27 +635,13 @@ function App() {
           </div>
           <h2>upload <em className="serif">documents</em> to begin</h2>
           <p>add one or more pdfs and athena will index them for grounded, cited answers.</p>
-          <UploadDropzone onFiles={handleFileUpload} disabled={loading} />
-          <UploadQueue
-            uploadQueue={uploadQueue}
-            unfinished={unfinished}
-            onResume={resumeUpload}
-            onCancel={cancelUpload}
-            onPickFiles={handleFileUpload}
-            onDiscardUnfinished={discardUnfinished}
-          />
+          <UploadDropzone onFiles={uploads.upload} disabled={loading} />
+          {uploadQueue}
         </div>
       ) : (
         <>
-          <UploadDropzone onFiles={handleFileUpload} disabled={loading} compact={canChat} />
-          <UploadQueue
-            uploadQueue={uploadQueue}
-            unfinished={unfinished}
-            onResume={resumeUpload}
-            onCancel={cancelUpload}
-            onPickFiles={handleFileUpload}
-            onDiscardUnfinished={discardUnfinished}
-          />
+          <UploadDropzone onFiles={uploads.upload} disabled={loading} compact={canChat} />
+          {uploadQueue}
           <MessageList
             chatId={activeChatId}
             onDecidePermission={handlePermission}
@@ -1100,7 +650,7 @@ function App() {
             onToggleSources={toggleSources}
             onViewSource={(source) => open('source', source)}
             onOpenSettings={() => open('apiKey')}
-            animateFrom={baselineRef.current[activeChatId] ?? Infinity}
+            animateFrom={conversations.baselineOf(activeChatId)}
             focus={searchFocus?.chatId === activeChatId ? searchFocus : null}
             onFocusDone={() => setSearchFocus(null)}
             canRedo={!loading && canRedoLast(messages)}
@@ -1111,14 +661,15 @@ function App() {
           {showTerminal && <Terminal messages={messages} onClose={() => setShowTerminal(false)} />}
           <ChatInput
             input={input}
-            setInput={setInput}
+            setInput={(text) => setDraft(activeChatId, text)}
             onSubmit={handleSubmit}
             onCancel={handleCancelResponse}
             canChat={canChat}
+            ready={historyState === 'ready'}
             loading={loading}
             agentEnabled={agentEnabled}
           />
-          {loading && !messages[messages.length - 1]?.streaming && (
+          {loading && !isStreaming(messages) && (
             <div className="loading">
               <span className="typing-dots" aria-hidden="true"><i /><i /><i /></span>
               working
@@ -1148,6 +699,7 @@ function App() {
           onOpenSearch={() => open('search')}
           contextUsage={contextUsageByChat[activeChatId]}
           onOpenAgent={() => open('agent')}
+          onOpenExperiments={() => open('experiments')}
           terminalOpen={showTerminal}
           onToggleTerminal={() => setShowTerminal((open) => !open)}
           infoPanelOpen={showInfoPanel}
@@ -1196,6 +748,14 @@ function App() {
           />
         )}
 
+        {showExperiments && activeChatId && (
+          <ExperimentsModal
+            chatId={activeChatId}
+            onApplied={setChatConfig}
+            onClose={() => close('experiments')}
+          />
+        )}
+
         {showMerge && activeChat?.parent_id && parentChat && (
           <MergeModal
             branch={activeChat}
@@ -1215,6 +775,7 @@ function App() {
           <ContextModal
             chatId={activeChatId}
             onChanged={() => refreshContextUsage(activeChatId)}
+            onConfigChanged={setChatConfig}
             onClose={() => close('context')}
           />
         )}

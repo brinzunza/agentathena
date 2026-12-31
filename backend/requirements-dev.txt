@@ -1,1 +1,4 @@
+# To run the tests and the linter, on top of requirements.txt
+-r requirements.txt
 pytest
+ruff

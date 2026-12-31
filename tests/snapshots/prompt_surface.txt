@@ -140,58 +140,6 @@ Message:
     Document excerpts:
     {document}
 
-===== hallucination grader prompt =====
-[system]
-The Answer below may mix general knowledge with facts the model claims come from the
-    Knowledge Base — those claims are wrapped in **bold**. Ignore all non-bold text entirely. For each
-    **bolded** span only, check whether it is actually supported by the Documents or Conversation Context.
-
-[human]
-Documents:
-    {documents}
-
-    Conversation Context:
-    {conversation_history}
-
-    Answer to evaluate:
-    {generation}
-
-    Score 'no' only if a **bolded** span makes a claim not supported by or contradicting the Documents or
-    Conversation Context. If there are no bolded spans, or all bolded spans are supported, score 'yes'.
-
-    Return only {{"score": "yes"}} or {{"score": "no"}}
-
-===== answer grader prompt =====
-[system]
-Does this answer adequately address the question? Consider the conversation context if relevant.
-
-[human]
-Answer to evaluate:
-    {generation}
-
-    Conversation context:
-    {conversation_history}
-
-    Question:
-    {question}
-
-    Score 'yes' if the answer:
-    - Provides relevant detail
-    - Is relevant to the conversation flow
-
-    Score 'no' if off-topic.
-
-    Return only {{"score": "yes"}} or {{"score": "no"}}
-
-===== question rewrite prompt =====
-[system]
-Rephrase the user's question so it is clear and self-contained for a search engine.
-
-[human]
-Original Question: {question}
-
-Output:
-
 ===== context compaction prompt =====
 [system]
 Condense the conversation below into a compact summary that lets it continue. Keep, in

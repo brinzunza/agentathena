@@ -17,12 +17,6 @@ export const TrashIcon = () => (
   </svg>
 );
 
-export const RefreshIcon = () => (
-  <svg {...base}>
-    <path d="M13 8a5 5 0 1 1-1.6-3.66M13 2.5v3h-3" />
-  </svg>
-);
-
 export const UploadCloudIcon = ({ size = 15 }) => (
   <svg {...base} width={size} height={size}>
     <path d="M4.8 11.5A2.8 2.8 0 0 1 5.2 6a3.6 3.6 0 0 1 6.9-1.2A2.7 2.7 0 0 1 11.5 10" style={{ fill: 'none' }} />
@@ -84,20 +78,6 @@ export const KeyIcon = () => (
   <svg {...base}>
     <circle cx="5" cy="11" r="2.5" />
     <path d="M6.8 9.2 12.5 3.5M10.5 5.5l1.3 1.3M12.2 3.8l1.3 1.3" />
-  </svg>
-);
-
-export const InfoIcon = () => (
-  <svg {...base}>
-    <circle cx="8" cy="8" r="6" />
-    <path d="M8 7.3v4M8 5.2v.1" />
-  </svg>
-);
-
-export const CompassIcon = () => (
-  <svg {...base}>
-    <circle cx="8" cy="8" r="6" />
-    <path d="M10.3 5.7 9 9l-3.3 1.3L7 7l3.3-1.3Z" />
   </svg>
 );
 

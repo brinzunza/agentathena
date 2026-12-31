@@ -52,5 +52,5 @@ describe('the search shortcut', () => {
 });
 
 test('every dialog the app renders is a known name', () => {
-  expect(MODAL_NAMES).toEqual(['newChat', 'apiKey', 'library', 'agent', 'merge', 'search', 'context', 'source']);
+  expect(MODAL_NAMES).toEqual(['newChat', 'apiKey', 'library', 'agent', 'experiments', 'merge', 'search', 'context', 'source']);
 });

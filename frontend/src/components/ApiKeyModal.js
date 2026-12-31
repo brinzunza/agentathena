@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import axios from 'axios';
-import { API_BASE } from '../App';
+import { API_BASE, reasonOf } from '../api';
 import { CloseIcon } from './Icons';
 
 const CLOUD = [
@@ -57,7 +57,7 @@ function ApiKeyModal({ onClose, onChanged }) {
       if (after) after();
       onChanged();
     } catch (err) {
-      setError(err.response?.data?.detail || fallbackError);
+      setError(reasonOf(err, fallbackError));
     }
     setBusy(null);
   };

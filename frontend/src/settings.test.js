@@ -1,6 +1,6 @@
 import {
   ALL_TABS, advancedCount, changedSummary, errorsByField, exportPayload, fieldsByGroup, formatValue, indexVerdict, inputText,
-  isActive, isModified, mapValue, matchesFilter, modifiedCounts, parseImport, parseInput, rebuildCost, reindexChanges,
+  isActive, isModified, mapValue, matchesFilter, modifiedCounts, parseImport, parseInput, rebuildCost,
   requirementNote, sameValue, setMapValue, toggleTool, toolIsOn, unsupportedReason, valueOf, visibleFields,
 } from './settings';
 
@@ -154,11 +154,6 @@ describe('tools', () => {
 });
 
 describe('the index', () => {
-  test('which chunking settings need a rebuild', () => {
-    const changed = reindexChanges(schema, { chunk_size: 1200 }, { chunk_size: 800, retrieval_top_k: 9 });
-    expect(changed.map((f) => f.key)).toEqual(['chunk_size']);
-    expect(reindexChanges(schema, {}, { chunk_size: 1200 })).toEqual([]);
-  });
   test('says how the index compares', () => {
     expect(indexVerdict(null)).toBeNull();
     expect(indexVerdict({ rebuilding: true, built: [], stale: [] }).state).toBe('busy');

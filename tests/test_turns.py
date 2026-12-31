@@ -225,7 +225,7 @@ class TestTheStreamEndpoint:
         import asyncio
 
         async def drive():
-            streaming = await main.qa_chat_stream(chat_id, main.ChatMessage(content="again"))
+            streaming = main.qa_chat_stream(chat_id, main.ChatMessage(content="again"))
             it = streaming.body_iterator
             first = await it.__anext__()        # "started"
             second = await it.__anext__()       # the first chunk
@@ -254,7 +254,7 @@ class TestADroppedConnection:
 
         def read_then_drop(events_to_read):
             async def drive():
-                streaming = await main.qa_chat_stream(chat_id, main.ChatMessage(content="hi"))
+                streaming = main.qa_chat_stream(chat_id, main.ChatMessage(content="hi"))
                 iterator = streaming.body_iterator
                 for _ in range(events_to_read):
                     await iterator.__anext__()
@@ -296,7 +296,7 @@ class TestWhenTheGeneratorIsNotClosed:
         monkeypatch.setattr(main, "run_agent", agent)
 
         async def drive():
-            streaming = await main.qa_chat_stream(chat_id, main.ChatMessage(content="hi"))
+            streaming = main.qa_chat_stream(chat_id, main.ChatMessage(content="hi"))
             iterator = streaming.body_iterator
             await iterator.__anext__()                 # started
             await iterator.__anext__()                 # partial
@@ -315,7 +315,7 @@ class TestWhenTheGeneratorIsNotClosed:
                                                                  {"type": "complete", "response_time": 1, "steps": 0}]))
 
         async def drive():
-            streaming = await main.qa_chat_stream(chat_id, main.ChatMessage(content="hi"))
+            streaming = main.qa_chat_stream(chat_id, main.ChatMessage(content="hi"))
             async for _ in streaming.body_iterator:
                 pass
             await streaming.background()

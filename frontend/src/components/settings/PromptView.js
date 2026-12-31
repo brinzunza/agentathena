@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import axios from 'axios';
-import { API_BASE } from '../../App';
+import { API_BASE } from '../../api';
 
 // The exact system prompt and tool list the next reply starts from, under the settings as saved.
 function PromptView({ chatId, version }) {

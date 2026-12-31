@@ -1,38 +1,27 @@
-# Dependencies
-node_modules/
-backend_env/
-files/
-chroma_db/
-faiss_db/
-backend/chats/
+# Your chats, documents and keys
+.env
+.env.*
+!.env.example
+/backend/chats/
+/chats/
 
-# Python cache
+# Python
+/backend_env/
+.venv/
 __pycache__/
 *.pyc
-*.pyo
-*.pyd
-.Python
+.pytest_cache/
+.ruff_cache/
 
-# Build outputs
-/frontend/dist/
+# Web app
+node_modules/
 /frontend/build/
 
-# Environment files
-.env
-.env.local
-.env.development.local
-.env.test.local
-.env.production.local
+# Desktop app
+/desktop/src-tauri/target/
+/desktop/src-tauri/gen/
 
-# OS files
+# Tools and OS
+.claude/settings.local.json
 .DS_Store
 Thumbs.db
-
-# Desktop app
-desktop/node_modules/
-desktop/src-tauri/target/
-desktop/src-tauri/gen/
-
-# Python caches
-__pycache__/
-.pytest_cache/

@@ -1,7 +1,6 @@
 """The settings schema, how it is stored and what the endpoints do with it."""
 
 import json
-import os
 
 import pytest
 from fastapi.testclient import TestClient

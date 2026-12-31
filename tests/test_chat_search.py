@@ -1,7 +1,11 @@
-import chat_manager
+import os
+import time
+
 import pytest
 from fastapi.testclient import TestClient
 
+import chat_index
+import chat_manager
 import main
 
 
@@ -81,9 +85,6 @@ def test_the_endpoint_returns_results():
 
 # --- the full-text index behind search (chat_index.py) ---
 
-import chat_index
-import os
-import time
 
 
 def search(query):
