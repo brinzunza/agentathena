@@ -43,6 +43,10 @@ CLOUD_PROVIDERS = {
 }
 ALL_PROVIDERS = tuple(CLOUD_PROVIDERS) + ("ollama",)
 
+# Without it a small model at temperature 0 gets stuck: llama3.2 listing names from a document repeated the same few
+# lines until its output limit, and with it didn't. repetition.py catches what still slips through.
+OLLAMA_REPEAT_PENALTY = 1.1
+
 
 def _env_file_path() -> str:
     """Path to the .env file, creating one alongside it if none exists yet."""
@@ -334,7 +338,7 @@ def get_llm(temperature: float = 0, streaming: bool = True, provider: str | None
     log.debug("model: Ollama %s", model_name)
 
     # Map common kwargs to Ollama-specific parameters
-    ollama_kwargs = dict(sampling)
+    ollama_kwargs = {**sampling, "repeat_penalty": OLLAMA_REPEAT_PENALTY}
     if 'num_predict' in kwargs:
         ollama_kwargs['num_predict'] = kwargs['num_predict']
     if max_tokens:

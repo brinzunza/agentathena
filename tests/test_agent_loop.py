@@ -4,6 +4,7 @@ import pytest
 import agent
 import agent_tools
 from fakes import ScriptedLLM, call, retrieving, text
+from repetition import LOOP_NOTICE
 
 
 @pytest.fixture(autouse=True)
@@ -232,13 +233,53 @@ def test_the_web_is_off_limits_until_the_documents_have_been_searched(chat_id, m
     monkeypatch.setattr(agent_tools.ToolBox, "web_search", web_search)
     monkeypatch.setattr(agent_tools.ToolBox, "search_documents", search_documents)
 
-    llm = ScriptedLLM(call("web_search", {"query": "refund days"}), call("search_documents", {"query": "refund days"}, "c2"),
-                      call("web_search", {"query": "refund days"}, "c3"), text("answer"))
+    llm = ScriptedLLM(call("web_search", {"query": "refund days"}), call("web_search", {"query": "refund days"}, "c2"),
+                      text("answer"))
     events = run(chat_id, monkeypatch, llm, question="how many days do I have to return an item?")
-    statuses = [e["status"] for e in events if e["type"] == "step_result"]
-    assert statuses == ["skipped", "ok", "ok"]
+    # The documents are searched in its place, without waiting for the model to do as it is told
+    steps = [(e["id"], e["tool"], e["args"]) for e in events if e["type"] == "step"]
+    assert steps == [(1, "web_search", {"query": "refund days"}), (2, "search_documents", {"query": "refund days"}),
+                     (3, "web_search", {"query": "refund days"})]
+    assert [(e["id"], e["status"]) for e in events if e["type"] == "step_result"] == [(1, "skipped"), (2, "ok"), (3, "ok")]
     assert web_calls == ["refund days"]   # only the call made after the documents were searched
     assert "resume" in llm.calls[0][0].content
+    told = llm.calls[1][-1]
+    assert told.tool_call_id == "call-1" and "The web was not searched" in told.content and "doc result" in told.content
+
+
+def test_a_web_search_that_was_redirected_is_not_remembered_as_one(chat_id, monkeypatch):
+    monkeypatch.setattr(agent_tools, "has_documents", lambda path: True)
+    monkeypatch.setattr(agent_tools, "list_documents", lambda *a, **k: [{"name": "resume", "chunk_count": 1}])
+
+    def search_documents(self, query):
+        """Search the documents."""
+        return "doc result"
+
+    monkeypatch.setattr(agent_tools.ToolBox, "search_documents", search_documents)
+    run(chat_id, monkeypatch, ScriptedLLM(call("web_search", {"query": "refund days"}), text("30 days")), question="refund window?")
+    assert chat_manager.get_context(chat_id)[0]["looked_up"] == ['document search "refund days"']
+
+
+def test_a_page_opened_before_the_documents_were_searched_is_only_redirected(chat_id, monkeypatch):
+    monkeypatch.setattr(agent_tools, "has_documents", lambda path: True)
+    monkeypatch.setattr(agent_tools, "list_documents", lambda *a, **k: [{"name": "resume", "chunk_count": 1}])
+    llm = ScriptedLLM(call("fetch_url", {"url": "https://example.test"}), text("answer"))
+    events = run(chat_id, monkeypatch, llm, question="what does it say?")
+    assert [e["status"] for e in events if e["type"] == "step_result"] == ["skipped"]     # there are no words to search for
+
+
+# --- a model stuck repeating itself ---
+
+def test_a_reply_that_loops_is_stopped_and_kept_once(chat_id, monkeypatch):
+    line = "* Ysasi (also appears as a variant of Isunza)\n"
+    llm = ScriptedLLM(text("Names found:\n", "* Isunza\n", *[line] * 500))
+    events = run(chat_id, monkeypatch, llm, question="which names appear?")
+    answer = answer_of(events)
+    assert answer == "Names found:\n* Isunza\n" + line.strip()
+    assert sum(e["type"] == "chunk" for e in events) < 60           # stopped early, not after all 500
+    assert len(llm.calls) == 1                                      # and not asked to continue
+    assert [e["message"] for e in events if e["type"] == "notice"] == [LOOP_NOTICE]
+    assert chat_manager.get_context(chat_id)[0]["answer"] == answer  # the repeats don't go back to the model later
 
 
 # --- fallback and glitches ---

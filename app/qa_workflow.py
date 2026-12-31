@@ -14,6 +14,7 @@ import chat_manager
 import context_manager
 from document_processor import has_documents
 from llm_prompts import chain_args, get_generator, get_relevance_checker, parse_relevance_verdict
+from repetition import LOOP_NOTICE, LoopGuard
 from retrieval import ConfiguredRetriever, context_text
 
 log = logging.getLogger(__name__)
@@ -108,14 +109,24 @@ def classic_events(chat_id: str, question: str, history, chroma_db_path: str, fi
 
     # The matched chunks are what get cited; the model reads the larger section around each one
     answer = ""
-    for chunk in get_generator(**chain_args(config)).stream({
+    guard = LoopGuard()
+    stream = get_generator(**chain_args(config)).stream({
         "conversation_history": history,
         "document": context_text(docs, files_path, config, chroma_db_path),
         "question": question,
-    }):
+    })
+    for chunk in stream:
         if chunk:
             answer += chunk
             yield {"type": "chunk", "content": chunk}
+            unstuck = guard.feed(chunk)
+            if unstuck is not None:
+                stream.close()
+                answer = unstuck
+                yield {"type": "reset"}
+                yield {"type": "chunk", "content": answer}
+                yield {"type": "notice", "message": LOOP_NOTICE}
+                break
 
     # Only a finished answer joins the context: a reply the user cancels never gets here. A failure to save it
     # shouldn't cost them the answer they just watched stream in.
