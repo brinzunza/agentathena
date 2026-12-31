@@ -57,6 +57,10 @@ export function waitForOnline(signal) {
   });
 }
 
+// Pause, resume or cancel the processing of an upload. Returns the job as it then is; a running one gets to it at its
+// next checkpoint, and says so in `stopping` until then.
+export const controlJob = (base, jobId, action) => call(`${base}/documents/upload/${jobId}/${action}`, { method: 'POST' });
+
 export function createUploadApi(base, chatId) {
   const root = `${base}/chats/${chatId}/uploads`;
   return {
@@ -74,6 +78,8 @@ export function createUploadApi(base, chatId) {
     process: (uploadIds) => call(`${root}/process`, json({ upload_ids: uploadIds })),
 
     abort: (uploadId) => call(`${root}/${uploadId}`, { method: 'DELETE' }),
+
+    listProcessing: async () => (await call(`${base}/chats/${chatId}/documents/processing`)).jobs,
 
     listUnfinished: async () => (await call(root)).uploads,
   };

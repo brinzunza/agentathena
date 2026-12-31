@@ -43,6 +43,7 @@ def read(chroma_db_path: str) -> Dict[str, dict]:
 
 
 def _write(chroma_db_path: str, files: Dict[str, dict]) -> None:
+    # Only ever written under _lock, so one temporary name is enough
     path = path_for(chroma_db_path)
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
     tmp = path + ".tmp"

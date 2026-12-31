@@ -7,10 +7,10 @@ chat's folder, so the UI can poll it, leave and come back, or cancel it.
 """
 
 import json
+import logging
 import os
 import re
 import threading
-import time
 import uuid
 from datetime import datetime
 from typing import Callable, Dict, Optional
@@ -22,6 +22,9 @@ import context_manager
 from agent import agent_loop, today_string
 from agent_tools import SAVE_TOOL, ToolBox, real_home
 from llm_prompts import chain_args, get_research_planner, get_research_writer, research_note_prompt, tool_hint_lines
+from retrieval import without_list_marker
+
+log = logging.getLogger(__name__)
 
 MAX_SUBQUESTIONS = 5
 STEPS_PER_SUBQUESTION = 8
@@ -29,6 +32,11 @@ MAX_NOTES_CHARS = 12000
 
 _active: Dict[str, threading.Event] = {}   # job id -> cancel flag, while its thread runs
 _active_lock = threading.Lock()
+_start_lock = threading.Lock()             # so two requests at once can't both find that nothing is running
+
+
+class AlreadyRunning(ValueError):
+    """The chat has a research job going already."""
 
 
 def _research_dir(chat_id: str) -> str:
@@ -40,6 +48,8 @@ def _job_path(chat_id: str, job_id: str) -> str:
 
 
 def _save(chat_id: str, job: dict) -> None:
+    if not chat_manager.chat_exists(chat_id):
+        return              # the chat was deleted: writing would bring its folder back
     os.makedirs(_research_dir(chat_id), exist_ok=True)
     chat_manager._write_json_atomic(_job_path(chat_id, job["id"]), job)
 
@@ -94,7 +104,7 @@ def recover_interrupted() -> int:
                     _save(chat_id, job)
                     settled += 1
             except (OSError, ValueError, KeyError) as e:
-                print(f"WARNING: could not check research job {name}: {e}")
+                log.warning("could not check research job %s: %s", name, e)
     return settled
 
 
@@ -120,31 +130,50 @@ def cancel_job(chat_id: str, job_id: str) -> bool:
     return True
 
 
+def cancel_chat(chat_id: str) -> None:
+    """Stop whatever research a chat has running (it is being deleted)."""
+    try:
+        names = os.listdir(_research_dir(chat_id))
+    except OSError:
+        return
+    with _active_lock:
+        for name in names:
+            flag = _active.get(name.removesuffix(".json"))
+            if flag:
+                flag.set()
+
+
 def start_research(chat_id: str, topic: str, classify_error: Callable) -> dict:
     """
     Start a research job on a background thread.
 
     Raises:
-        ValueError: if the chat doesn't exist, the topic is empty, or this
-            chat already has a job running
+        ChatNotFound: if the chat doesn't exist
+        AlreadyRunning: if this chat already has a job running
+        ValueError: if the topic is empty
     """
     topic = topic.strip()
     if not chat_manager.chat_exists(chat_id):
-        raise ValueError(f"Chat not found: {chat_id}")
+        raise chat_manager.ChatNotFound(chat_id)
     if not topic:
         raise ValueError("Give me a topic to research.")
-    if has_running_job(chat_id):
-        raise ValueError("A research job is already running in this chat. Cancel it or wait for it to finish.")
-
     job = {
         "id": uuid.uuid4().hex[:12], "topic": topic, "status": "running", "phase": "planning",
         "current": "", "plan": [], "notes": [], "report": "", "error": "", "error_code": "",
         "created_at": datetime.now().isoformat(), "finished_at": "",
     }
-    _save(chat_id, job)
     cancel = threading.Event()
-    with _active_lock:
-        _active[job["id"]] = cancel
+    with _start_lock:
+        if has_running_job(chat_id):
+            raise AlreadyRunning("A research job is already running in this chat. Cancel it or wait for it to finish.")
+        with _active_lock:
+            _active[job["id"]] = cancel
+        try:
+            _save(chat_id, job)
+        except Exception:
+            with _active_lock:
+                _active.pop(job["id"], None)
+            raise
     threading.Thread(target=_run, args=(chat_id, job, cancel, classify_error), daemon=True).start()
     return job
 
@@ -152,7 +181,7 @@ def start_research(chat_id: str, topic: str, classify_error: Callable) -> dict:
 def _parse_plan(text: str) -> list:
     questions = []
     for line in text.splitlines():
-        line = re.sub(r"^\s*(?:[-*•]|\d+[.)])\s*", "", line).strip()
+        line = without_list_marker(line.replace("**", ""))
         if len(line) > 8:
             questions.append(line)
     return questions[:MAX_SUBQUESTIONS]
@@ -207,7 +236,7 @@ def _run(chat_id: str, job: dict, cancel: threading.Event, classify_error: Calla
                     # the sub-question still fails, note that and move on - unless the
                     # error is one every later step would hit too (no credits, bad key,
                     # Ollama down), in which case the job fails with that message.
-                    print(f"research sub-question failed (attempt {attempt + 1}): {e}")
+                    log.warning("a research sub-question failed (attempt %d): %s", attempt + 1, e)
                     code, message = classify_error(e)
                     if code != "error":
                         raise
@@ -230,7 +259,7 @@ def _run(chat_id: str, job: dict, cancel: threading.Event, classify_error: Calla
             except Exception as e:
                 if classify_error(e)[0] != "error":
                     raise
-                print(f"research report failed, retrying once: {e}")
+                log.warning("the research report failed, retrying once: %s", e)
                 report = writer.invoke({"topic": job["topic"], "notes": notes_text})
             if cancel.is_set():
                 # Cancelled while the report was being written: that call can't be interrupted, but
@@ -242,9 +271,9 @@ def _run(chat_id: str, job: dict, cancel: threading.Event, classify_error: Calla
                 try:
                     context_manager.record_turn(chat_id, f"/research {job['topic']}", job["report"])
                 except Exception as e:
-                    print(f"WARNING: failed to record research in context: {e}")
+                    log.warning("couldn't record the research in the chat's context: %s", e)
     except Exception as e:
-        print(f"ERROR in research job {job['id']}: {e}")
+        log.exception("research job %s failed", job["id"])
         job["status"] = "error"
         job["error_code"], job["error"] = classify_error(e)
     finally:
@@ -253,6 +282,6 @@ def _run(chat_id: str, job: dict, cancel: threading.Event, classify_error: Calla
         try:
             _save(chat_id, job)
         except Exception as e:
-            print(f"WARNING: could not save research job: {e}")
+            log.warning("could not save research job: %s", e)
         with _active_lock:
             _active.pop(job["id"], None)

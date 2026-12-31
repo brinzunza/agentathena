@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
+import { reasonOf } from '../api';
 import { CloseIcon } from './Icons';
 import { branchCandidates } from '../branches';
 
@@ -58,8 +59,7 @@ function MergeModal({ branch, parent, messages, parentBusy, onMerge, onClose }) 
         delete_branch: deleteBranch,
       });
     } catch (err) {
-      const detail = err.response?.data?.detail;
-      setError((typeof detail === 'string' ? detail : detail?.message) || 'failed to merge');
+      setError(reasonOf(err, 'failed to merge'));
       setMerging(false);
     }
   };

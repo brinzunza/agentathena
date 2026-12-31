@@ -1,7 +1,6 @@
 """Chunking settings: what indexing does with them, how a chat remembers what it indexed with, and rebuilding."""
 
 import os
-import shutil
 
 import pytest
 from fastapi.testclient import TestClient
@@ -9,6 +8,7 @@ from fastapi.testclient import TestClient
 import chat_manager
 import document_processor as dp
 import index_state
+import document_jobs
 import main
 import processing_status as pstatus
 import settings_schema as schema
@@ -98,7 +98,7 @@ def md_files(tmp_path):
 @pytest.fixture
 def summaries(monkeypatch):
     asked = []
-    monkeypatch.setattr(dp, "_generate_summary_with_ollama", lambda chunk, around, name: asked.append(chunk) or "SUMMARY")
+    monkeypatch.setattr(dp, "_summarize_chunk", lambda chunk, around, name, ask=None: asked.append(chunk) or "SUMMARY")
     return asked
 
 
@@ -154,8 +154,8 @@ def test_the_markdown_splitter_breaks_at_headings(md_files, summaries):
 def test_indexing_passes_the_options_down(tmp_path, monkeypatch):
     seen = {}
     monkeypatch.setattr(dp, "_get_vectorstore", lambda path: type("S", (), {
-        "get": lambda self, include=None: {"ids": [], "metadatas": []}, "add_documents": lambda self, docs: seen.setdefault("added", len(docs))})())
-    monkeypatch.setattr(dp, "_process_markdown_files", lambda files, size, overlap, cb, splitter, summary: seen.update(
+        "get": lambda self, include=None: {"ids": [], "metadatas": []}, "add_documents": lambda self, docs: seen.setdefault("added", len(docs)) and ["id"]})())
+    monkeypatch.setattr(dp, "_process_markdown_files", lambda files, size, overlap, cb, splitter, summary, ask=None: seen.update(
         size=size, overlap=overlap, splitter=splitter, summary=summary) or [object()])
     folder = tmp_path / "f"
     folder.mkdir()
@@ -181,8 +181,8 @@ class TestUploadsFollowTheChatsSettings:
         pdf = tmp_path / "paper.pdf"
         pdf.write_bytes(b"%PDF-1.4")
         seen = {}
-        monkeypatch.setattr(main, "pdf_to_markdown", lambda *a, **k: None)
-        monkeypatch.setattr(main, "index_documents", lambda *a, **k: seen.update(k))
+        monkeypatch.setattr(document_jobs, "pdf_to_markdown", lambda *a, **k: None)
+        monkeypatch.setattr(document_jobs, "index_documents", lambda *a, **k: seen.update(k))
         chroma = str(tmp_path / "chats" / "x" / "chroma_db")
         os.makedirs(os.path.dirname(chroma))
         main.process_documents_background("u1", [str(pdf)], chroma, str(tmp_path))
@@ -190,9 +190,9 @@ class TestUploadsFollowTheChatsSettings:
         assert index_state.read(chroma)["paper.md"]["chunk_size"] == 640
 
     def test_a_job_with_no_chat_uses_the_defaults(self):
-        assert main.settings_of_job("nobody") == schema.defaults()
+        assert document_jobs.settings_of_job("nobody") == schema.defaults()
         main.upload_progress["gone"] = {"chat_id": "deleted-chat"}
-        assert main.settings_of_job("gone") == schema.defaults()
+        assert document_jobs.settings_of_job("gone") == schema.defaults()
 
 
 # --- the report and the rebuild ---
@@ -253,7 +253,7 @@ def fake_indexer(monkeypatch, fail=None, seen=None):
         if fail:
             raise fail
         progress_callback(2, 2, "paper.md")
-    monkeypatch.setattr(main, "index_documents", index)
+    monkeypatch.setattr(document_jobs, "index_documents", index)
 
 
 def test_a_rebuild_swaps_in_the_new_index_and_records_it(client, indexed_chat, monkeypatch):
@@ -266,6 +266,7 @@ def test_a_rebuild_swaps_in_the_new_index_and_records_it(client, indexed_chat, m
     response, job = run_rebuild(client, chat)
     assert response.status_code == 200 and response.json()["status"] == "processing"
     assert job["status"] == pstatus.COMPLETED and job["progress"] == 100 and "finished_at" in job
+    assert callable(seen.pop("ask"))                    # summaries are written by the chat's own model
     assert seen == {"chunk_size": 500, "chunk_overlap": 50, "splitter": "markdown", "summary_line": False, "path": chroma + ".new"}
     assert os.listdir(chroma) == ["built-by-rebuild"]                                  # the new index is the index
     assert not os.path.exists(chroma + ".new") and not os.path.exists(chroma + ".old")
@@ -306,7 +307,7 @@ def test_progress_is_reported_while_rebuilding(client, indexed_chat, monkeypatch
         os.makedirs(chroma_path, exist_ok=True)
         progress_callback(1, 4, "paper.md")
         steps.append(dict(main.upload_progress[next(iter(main.upload_progress))]))
-    monkeypatch.setattr(main, "index_documents", index)
+    monkeypatch.setattr(document_jobs, "index_documents", index)
     run_rebuild(client, chat)
     assert steps[0]["status"] == pstatus.INDEXING and steps[0]["message"] == "chunk 1/4" and 5 < steps[0]["progress"] < 95
     assert steps[0]["current_file"] == "paper.md"

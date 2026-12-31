@@ -4,7 +4,7 @@ import axios from 'axios';
 import ApiKeyModal from './ApiKeyModal';
 
 jest.mock('axios', () => ({ __esModule: true, default: { get: jest.fn(), post: jest.fn(), delete: jest.fn() } }));
-jest.mock('../App', () => ({ API_BASE: 'http://api' }));
+jest.mock('../api', () => ({ ...jest.requireActual('../api'), API_BASE: 'http://api' }));
 
 const status = {
   provider: 'Ollama', provider_id: 'ollama', model: 'llama3.2:latest', has_key: false,

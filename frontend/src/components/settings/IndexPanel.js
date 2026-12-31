@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import axios from 'axios';
-import { API_BASE } from '../../App';
+import { API_BASE, reasonOf } from '../../api';
+import { pollFailureOutcome } from '../../uploadStatus';
 import { indexVerdict, rebuildCost } from '../../settings';
 
 const POLL_MS = 1500;
@@ -9,51 +10,74 @@ const POLL_MS = 1500;
 // The old index stays in use until the new one is complete, so a rebuild that fails changes nothing.
 function IndexPanel({ chatId, version, unsaved }) {
   const [report, setReport] = useState(null);
-  const [job, setJob] = useState(null);          // the running rebuild: { id, progress, message }
+  const [job, setJob] = useState(null);          // the running rebuild: { progress, message, file }
   const [confirming, setConfirming] = useState(false);
   const [error, setError] = useState(null);
-  const timer = useRef(null);
+  const following = useRef(null);       // the job being watched: { id, timer }
 
   const load = useCallback(async () => {
     try {
       const { data } = await axios.get(`${API_BASE}/chats/${chatId}/index`);
       setReport(data);
+      return data;
     } catch (err) {
       setReport(null);
       setError('could not read the index');
+      return null;
     }
   }, [chatId]);
 
-  useEffect(() => { load(); }, [load, version]);
-  useEffect(() => () => clearTimeout(timer.current), []);
-
   const watch = useCallback((id) => {
+    if (following.current?.id === id) return;
+    clearTimeout(following.current?.timer);
+    const current = { id, timer: null };
+    following.current = current;
+    let failures = 0;
+    const finish = (message = null) => {
+      following.current = null;
+      setJob(null);
+      setError(message);
+      load();
+    };
     const tick = async () => {
       try {
         const { data } = await axios.get(`${API_BASE}/documents/upload/status/${id}`);
-        setJob({ id, progress: data.progress, message: data.message, status: data.status, file: data.current_file });
-        if (data.status === 'completed') { setJob(null); load(); return; }
-        if (data.status === 'error') { setJob(null); setError(data.message); load(); return; }
+        if (following.current !== current) return;
+        failures = 0;
+        if (['completed', 'cancelled', 'paused'].includes(data.status)) { finish(); return; }
+        if (data.status === 'error') { finish(data.message); return; }
+        setJob({ progress: data.progress, message: data.message, file: data.current_file });
       } catch (err) {
-        setJob(null);
-        setError('lost track of the rebuild; check again in a moment');
-        load();
-        return;
+        if (following.current !== current) return;
+        failures += 1;
+        if (pollFailureOutcome(err, failures).giveUp) { finish('lost track of the rebuild; check again in a moment'); return; }
       }
-      timer.current = setTimeout(tick, POLL_MS);
+      current.timer = setTimeout(tick, POLL_MS);
     };
     tick();
   }, [load]);
+
+  // Work on the documents may already be going on (the settings were closed during a rebuild, or an upload is
+  // being indexed): pick it up, so the panel is right once it ends
+  useEffect(() => {
+    let stale = false;
+    load().then((data) => { if (!stale && data?.job) watch(data.job); });
+    return () => { stale = true; };
+  }, [load, watch, version]);
+  useEffect(() => () => {
+    clearTimeout(following.current?.timer);
+    following.current = null;
+  }, []);
 
   const rebuild = async () => {
     setConfirming(false);
     setError(null);
     try {
       const { data } = await axios.post(`${API_BASE}/chats/${chatId}/index/rebuild`);
-      setJob({ id: data.upload_id, progress: 0, message: 'starting', status: 'indexing' });
+      setJob({ progress: 0, message: 'starting' });
       watch(data.upload_id);
     } catch (err) {
-      setError(err.response?.data?.detail || 'could not start the rebuild');
+      setError(reasonOf(err, 'could not start the rebuild'));
     }
   };
 

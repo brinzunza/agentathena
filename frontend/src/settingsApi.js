@@ -1,5 +1,5 @@
 import axios from 'axios';
-import { API_BASE } from './App';
+import { API_BASE } from './api';
 
 // The settings schema doesn't change while the app runs, so it is fetched once and shared by everything that needs it
 let request = null;

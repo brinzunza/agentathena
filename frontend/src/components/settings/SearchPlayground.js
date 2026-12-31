@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import axios from 'axios';
-import { API_BASE } from '../../App';
+import { API_BASE } from '../../api';
 import RetrievalTrace from '../RetrievalTrace';
 
 // Try a search with the settings as they are (or with a change that isn't saved) and see what the model would read,

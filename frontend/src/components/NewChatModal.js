@@ -1,4 +1,6 @@
 import React, { useEffect, useState } from 'react';
+import { reasonOf } from '../api';
+import { MAX_CHAT_NAME } from '../branches';
 import { CloseIcon } from './Icons';
 
 function NewChatModal({ chats, onCreate, onClose }) {
@@ -23,7 +25,7 @@ function NewChatModal({ chats, onCreate, onClose }) {
     try {
       await onCreate(name.trim(), copyFrom || null);
     } catch (err) {
-      setError(err.response?.data?.detail || 'failed to create chat');
+      setError(reasonOf(err, 'failed to create chat'));
       setCreating(false);
     }
   };
@@ -46,6 +48,7 @@ function NewChatModal({ chats, onCreate, onClose }) {
             className="field-input"
             placeholder="optional: leave blank and athena names it"
             value={name}
+            maxLength={MAX_CHAT_NAME}
             onChange={(e) => setName(e.target.value)}
             autoFocus
           />

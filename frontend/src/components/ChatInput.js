@@ -3,9 +3,9 @@ import { SendIcon, StopIcon } from './Icons';
 
 const MAX_HEIGHT = 200;
 
-function ChatInput({ input, setInput, onSubmit, onCancel, canChat, loading, agentEnabled }) {
+function ChatInput({ input, setInput, onSubmit, onCancel, canChat, ready: historyReady = true, loading, agentEnabled }) {
   const box = useRef(null);
-  const ready = canChat && !loading && input.trim().length > 0;
+  const ready = canChat && historyReady && !loading && input.trim().length > 0;
 
   // The box grows with what you type, up to a limit, then scrolls
   useLayoutEffect(() => {
@@ -32,7 +32,7 @@ function ChatInput({ input, setInput, onSubmit, onCancel, canChat, loading, agen
           onChange={(e) => setInput(e.target.value)}
           onKeyDown={onKeyDown}
           placeholder={canChat ? (agentEnabled ? 'ask anything...' : 'ask about your documents...') : 'upload pdf files first'}
-          disabled={!canChat || loading}
+          disabled={!canChat || !historyReady || loading}
           className="chat-input"
           aria-label="message"
         />
@@ -42,7 +42,7 @@ function ChatInput({ input, setInput, onSubmit, onCancel, canChat, loading, agen
             <span className="send-label">stop</span>
           </button>
         ) : (
-          <button type="submit" className="send-button" disabled={!canChat || !input.trim()} aria-label="Send message">
+          <button type="submit" className="send-button" disabled={!ready} aria-label="Send message">
             <span className="send-label">send</span>
             <SendIcon />
           </button>

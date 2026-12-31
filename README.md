@@ -9,7 +9,7 @@ A document-grounded AI agent. Upload PDFs, ask questions about them, and let the
 ## What it does
 
 - **Chats with their own documents.** Each chat has its own set of PDFs. A new chat can start empty or copy another chat's documents.
-- **Resumable uploads.** PDFs are sent in chunks and the progress bar counts bytes the server has confirmed. If the connection drops, the upload retries and then offers a resume button; if you close the tab, choosing the same file again continues from where it stopped, even after a backend restart. Files can be up to 200 MB.
+- **Resumable uploads.** PDFs are sent in chunks and the progress bar counts bytes the server has confirmed. If the connection drops, the upload retries and then offers a resume button; if you close the tab, choosing the same file again continues from where it stopped, even after a backend restart. Files can be up to 200 MB. **Pause, resume or cancel** works at any point, also while a document is being converted and indexed: it stops after the current step, the chat stays usable, and resuming doesn't repeat what was done. (A paused upload is remembered until the backend restarts.)
 - **Cited answers.** Passages from your documents are highlighted in the reply, and the source chips open the document with the passage that matched marked strongly inside the larger section the model read, which is lightly shaded.
 - **An agent, not a fixed pipeline.** For each message the model decides what it needs and the steps show up in the chat:
   - search, read and list your documents
@@ -51,11 +51,11 @@ A document-grounded AI agent. Upload PDFs, ask questions about them, and let the
 
 ## How it works
 
-**Ingestion.** PDFs are converted to Markdown, with images described by a vision model (`gemma3:4b` through Ollama, only needed for PDFs that contain images). The text is split into chunks and each chunk is prefixed with a short AI-generated summary of where it sits in the document (contextual retrieval). Chunks are embedded locally with Nomic and stored in a per-chat Chroma database. Embeddings always run locally, whichever chat provider you use.
+**Ingestion.** PDFs are converted to Markdown, with images described by a vision model (`gemma3:4b` through Ollama unless `OLLAMA_VISION_MODEL` says otherwise; only needed for PDFs that contain images). The text is split into chunks and each chunk is prefixed with a short AI-generated summary of where it sits in the document (contextual retrieval). Chunks are embedded locally with Nomic and stored in a per-chat Chroma database. Embeddings always run locally, whichever chat provider you use.
 
 **Small chunks to find, bigger sections to read.** The search matches small chunks (1200 characters by default; chunking is a setting), so a question about one clause finds that clause. The model is then given the larger section of the document each hit sits in (about 3000 characters, split at headings and paragraphs, at most 9000 in all), so it can see which part of the document a passage is from and what surrounds it. Hits in the same section are shown once. Sections aren't stored: each chunk already records where it starts in the document's Markdown file, so the section is worked out from that file when you ask, which means chats indexed earlier get it with nothing re-embedded. The answer still cites and highlights the small chunk that matched. If the document can't be read or has changed since it was indexed, the model gets the chunk alone. The sizes are settings (*retrieval*, *chunking*); the defaults are the ones above.
 
-**Answering.** Each message runs a tool-calling loop (`app/agent.py`): the model either answers or asks for tools, the results go back to it, and this repeats up to a step limit you can set. If the model can't call tools, or you turn the agent off, a classic flow takes over: retrieve, drop chunks that aren't relevant to the question, then answer. A LangGraph workflow with answer grading and query rewriting (`app/qa_workflow.py`) backs the non-streaming endpoint.
+**Answering.** Each message runs a tool-calling loop (`app/agent.py`): the model either answers or asks for tools, the results go back to it, and this repeats up to a step limit you can set. If the model can't call tools, or you turn the agent off, a classic flow takes over: retrieve, drop chunks that aren't relevant to the question, then answer.
 
 **Small local models.** Models around 3B parameters are unreliable at choosing tools, so the code guards against the common mistakes: no tools for small talk, no code unless the message is about code, documents before the web, and a retry when a tool call comes back as broken JSON. A larger model such as `llama3.1:8b` follows instructions noticeably better but answers more slowly.
 
@@ -72,6 +72,18 @@ Every setting is per chat; a new chat copies the saved defaults (or the built-in
 | **context**, **agent** | The memory budget, auto-compaction, the agent on or off, code permission and the step limit. |
 
 **Try a search** (retrieval tab) runs a query with the settings as they are, or with unsaved changes next to the saved ones, and shows what the model would be given, without asking a question. The same engine answers questions, so what you see is what the agent gets (`POST /chats/{id}/retrieval/preview`).
+
+## Experiments
+
+*experiments* (sidebar) measures the agent instead of guessing. It runs your real agent, headless and on throwaway state, so nothing is written to the chat, code never runs, and web search is off unless you allow it.
+
+1. **Questions.** A small set per chat, each with rules for a good answer: phrases it must or mustn't include, documents it must cite, tools it must or mustn't call, a pattern, a step limit. A rule gives the same verdict every time. A rubric, graded 0 to 1 by a model, is there for what a rule can't say, and is the noisier of the two. *Add the questions asked in this chat* starts the set from your history.
+2. **Experiment.** Pick settings to try (presets for retrieval, search extras, which model answers and agent limits, or any setting that doesn't need re-indexing). *Compare* runs the chat as it is next to each value, one change at a time. *Tune* goes through the settings in turn and keeps a change only when it is a clear win. Each run is scored `success − λ·dollars per question − μ·seconds per question` (λ = 10, μ = 0.01 by default, spelled out in words on the screen).
+3. **Plan first.** *Check the plan* shows how many runs, which models, whether they're priced, and that questions go to your provider. Nothing is asked of a model until you confirm. Set a dollar or run limit and it stops there; it runs in the background and can be stopped.
+4. **Results.** Success rate, cost and time per question, tool calls, the score, and a verdict against the baseline: a difference counts only when it is more than two standard errors over at least three paired runs, otherwise it says *within noise*. ◆ marks settings nothing else beats on success, cost and time together. Click any cell to read the answer and each check. *Use* puts a variant's settings on the chat.
+5. **Monitor.** How the agent has been doing in ordinary use, from the traces saved with replies (time, tokens, cost per model; tool calls and failure rates; searches). It asks no model anything.
+
+Cost is the answer model's tokens at the published price (`app/model_prices.py`, dated; override or add models in `chats/_prices.json` through the screen). A cloud model with no known price shows no cost rather than zero, and Ollama models are free. Experiments live in `<chat>/experiments/`, questions in `<chat>/evals.json`. The API is in `backend/runtime_routes.py`.
 
 ## Requirements
 
@@ -96,34 +108,16 @@ No `.env` is needed. Athena uses Ollama when no API key is set.
 cp .env.example .env
 ```
 
-### 2. Start the backend (terminal 1)
-```bash
-chmod +x start_backend.sh
-./start_backend.sh
-```
-
-### 3. Start the frontend (terminal 2)
-```bash
-chmod +x start_frontend.sh
-./start_frontend.sh
-```
-
-### 4. Open the app
-- App: http://localhost:3000
-- API: http://localhost:8000 (listens on this machine only)
-
-Those are two development servers. To run Athena as a single, lighter process (no Node running), use the next section.
-
-Create a chat, drop in a PDF, and ask a question. Pick your provider and model under **ai provider**, and the tools and code permission under **agent**.
-
-## Run as one process
+### 2. Start Athena
 
 ```bash
 ./start_app.sh
 ```
-This builds the web app once (and again whenever the interface changes), then serves it and the API together at http://127.0.0.1:8000. It needs no Node process, which is about 600 MB less memory than the development servers. Use `PORT=8001 ./start_app.sh` to pick another port.
+The first run creates a Python environment in `backend_env/`, installs what is needed and builds the web app, which takes a few minutes. Then open http://127.0.0.1:8000, create a chat, drop in a PDF, and ask a question. Pick your provider and model under **ai provider**, and the tools and code permission under **settings**.
 
-**Which Python it uses.** `backend_env/` if it has every package the backend imports, otherwise your system `python3`. A virtual environment from before a dependency was added is brought up to date: only the missing packages are installed (honouring the versions in `requirements.txt`), and only into `backend_env` itself, never into a system Python. If that can't be done (no internet, or its Python was moved) it is skipped with a note saying what it lacks. `python3 backend/env_check.py` shows what any Python is missing, and `python3 -m pip install -r backend/requirements.txt` fixes it. The desktop app makes the same choice, but an app opened from Finder doesn't see your shell's `PATH` (there, `python3` is a macOS stub with no packages), so it asks your login shell which `python3` it would run, then tries every installed Python.framework version and Homebrew.
+This is one process serving the web app and the API, on this machine only. The web app is built again whenever its source changes. Use `PORT=8001 ./start_app.sh` to pick another port. To work on the code, see *Development*.
+
+**Which Python it uses.** `backend_env/` if it has every package the backend imports. One from before a dependency was added is brought up to date: only the missing packages are installed, and only into `backend_env` itself, never into a system Python. If there is no `backend_env` your system `python3` is used if it is complete, and otherwise the environment is created. `python3 backend/env_check.py` shows what any Python is missing. The desktop app makes the same choice except that it doesn't create an environment, and an app opened from Finder doesn't see your shell's `PATH` (there, `python3` is a macOS stub with no packages), so it asks your login shell which `python3` it would run, then tries every installed Python.framework version and Homebrew.
 
 ## Desktop app (macOS)
 
@@ -148,6 +142,8 @@ Settings live in `.env` (or are set from the app). All are optional.
 | `OPENAI_MODEL` | OpenAI model | `gpt-4o-mini` |
 | `ANTHROPIC_MODEL` | Claude model | `claude-haiku-5-5` |
 | `OLLAMA_MODEL` | Ollama chat model | `llama3.2:latest` |
+| `OLLAMA_VISION_MODEL` | Ollama model that describes images in PDFs | `gemma3:4b` |
+| `LOG_LEVEL` | How much the backend logs: `DEBUG`, `INFO`, `WARNING` or `ERROR`. Secrets are masked at every level. Set it in the shell, not in `.env` | `INFO` |
 | `LLM_FALLBACK` | `openai`, `anthropic` or `ollama`: answer with this provider when the chosen one is unusable (no credits, bad key, overloaded, unreachable). Off by default, because it sends your messages and the documents' text to a different provider | unset |
 
 Per-chat settings (model, retrieval, chunking, tools, code permission, context) are in the app and saved with each chat in `config.json`; see *Tuning*. `GET /settings/schema` lists every one with its default and range.
@@ -160,13 +156,15 @@ Per-chat settings (model, retrieval, chunking, tools, code permission, context) 
 - **No login.** The backend has no authentication and listens only on `127.0.0.1`. Don't expose it to a network.
 - **Your data.** Documents and chats stay in `backend/chats/` on your machine. With a cloud provider, the relevant excerpts and your messages go to that provider; web searches go to a public search engine (switchable off per chat).
 
-## Tests
+## Development
 
 ```bash
-pip install -r backend/requirements-dev.txt
-python3 -m pytest                                          # backend (no model or network needed)
-cd frontend && CI=true npx react-scripts test --watchAll=false   # frontend
+make setup      # once: backend_env with the test tools, and the web app's packages
+make dev        # the API on :8000 and the web app on :3000, both reloading as you edit
+make test       # every test; no model or network needed
+make lint       # ruff and eslint
 ```
+`make` lists the rest. `./start_backend.sh` and `./start_frontend.sh` run the two servers separately, and the API describes itself at http://localhost:8000/docs. [CONTRIBUTING.md](CONTRIBUTING.md) says how the code is organised and what to keep in step when you change it.
 
 The exact wording of every prompt and tool description the model sees is committed in `tests/snapshots/prompt_surface.txt`, and a test fails when it changes, so a reworded line shows up in review. After a deliberate change: `UPDATE_PROMPT_SNAPSHOT=1 python3 -m pytest tests/test_prompt_snapshot.py`, and commit the file. The system prompt keeps its fixed rules first and puts everything that varies (date, documents, tools, facts) last, so a local model can reuse the processed start between messages: measured on `llama3.1:8b`, the second message's prompt took 0.9 s instead of 3.0 s.
 
@@ -196,17 +194,29 @@ app/                  core logic, shared by the API
   retrieval.py          search engine: similarity, MMR, BM25, hybrid, rewrite, rerank, assembly
   index_state.py        what each document was indexed with; stale detection
   turn_trace.py         per-reply trace: model calls, tools, tokens, searches
-  document_processor.py chunking, contextual summaries, embeddings, sections
+  agent_runtime.py      headless runs, experiments (compare, tune), scoring, monitor
+  eval_sets.py          the questions and rules an agent is graded on
+  model_prices.py       dollars per million tokens, dated, with your overrides
+  document_processor.py chunking, contextual summaries, sections
+  local_embeddings.py   the embedding model, run on this machine (downloaded once, then offline)
   pdf_converter.py      PDF to Markdown with image descriptions
-  qa_workflow.py        LangGraph workflow (classic pipeline)
+  qa_workflow.py        the classic flow: retrieve, filter, answer
   chat_manager.py       per-chat storage: messages, context, config
   branches.py           forking a chat and merging a branch back
   uploads.py            chunked, resumable upload sessions
+  document_jobs.py      background conversion, indexing and rebuilding
+  logging_setup.py      logging, with secrets masked
 backend/main.py       FastAPI server
-frontend/             React app
+backend/runtime_routes.py  endpoints for questions, experiments, prices, monitor
+frontend/src/         React app
+  App.js                the page: which chat is open, and what its buttons do
+  hooks/                messages and saving them; uploads
+  conversation.js       how a streamed reply is put together
+  components/           what is on the screen
 desktop/              Tauri desktop window (Rust) around the backend
 tests/                backend tests; tests/live/ for real-model scenarios
 docs/                 demo video
+scripts/              picking (or creating) the Python environment
 ```
 
 ## Limitations

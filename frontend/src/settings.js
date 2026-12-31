@@ -167,11 +167,6 @@ export const mapValue = (field, values, key) => valueOf(field, values)[key] || '
 
 // --- the index ---
 
-// Settings that only take effect when the documents are indexed again, and have been changed from what is saved
-export function reindexChanges(schema, saved, draft) {
-  return schema.fields.filter((f) => f.reindex && !sameValue(valueOf(f, saved), valueOf(f, draft)));
-}
-
 // How the index compares with the chunking settings, in a sentence
 export function indexVerdict(report) {
   if (!report) return null;

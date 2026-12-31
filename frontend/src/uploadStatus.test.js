@@ -1,6 +1,6 @@
 import {
-  UPLOADING, INTERRUPTED, CONVERTING, INDEXING, CLEANUP, COMPLETED, ERROR, PROCESSING,
-  isTransferring, isFinished, isWorking, pollFailureOutcome, MAX_POLL_FAILURES,
+  UPLOADING, INTERRUPTED, CONVERTING, INDEXING, CLEANUP, COMPLETED, ERROR, PAUSED, CANCELLED, PROCESSING,
+  isTransferring, isFinished, isWaiting, isWorking, pollFailureOutcome, MAX_POLL_FAILURES,
 } from './uploadStatus';
 
 describe('upload states', () => {
@@ -8,25 +8,26 @@ describe('upload states', () => {
     expect([...PROCESSING].sort()).toEqual([CLEANUP, CONVERTING, INDEXING].sort());
   });
 
-  test('bytes are moving, or could move again, only while uploading or interrupted', () => {
-    expect([UPLOADING, INTERRUPTED].every(isTransferring)).toBe(true);
-    expect([CONVERTING, INDEXING, CLEANUP, COMPLETED, ERROR].some(isTransferring)).toBe(false);
+  test('a row is about sending while uploading or interrupted, or paused before the server took over', () => {
+    expect([UPLOADING, INTERRUPTED, PAUSED].every((status) => isTransferring({ status }))).toBe(true);
+    expect([CONVERTING, INDEXING, CLEANUP, COMPLETED, ERROR, CANCELLED].some((status) => isTransferring({ status }))).toBe(false);
+    expect(isTransferring({ status: PAUSED, processing: true })).toBe(false);
   });
 
-  test('completed and error are the only finished states', () => {
-    expect([COMPLETED, ERROR].every(isFinished)).toBe(true);
-    expect([UPLOADING, INTERRUPTED, CONVERTING, INDEXING, CLEANUP].some(isFinished)).toBe(false);
+  test('completed, error and cancelled are the only finished states', () => {
+    expect([COMPLETED, ERROR, CANCELLED].every(isFinished)).toBe(true);
+    expect([UPLOADING, INTERRUPTED, PAUSED, CONVERTING, INDEXING, CLEANUP].some(isFinished)).toBe(false);
   });
 
-  test('an interrupted upload is not working: it waits for you', () => {
-    expect(isWorking(INTERRUPTED)).toBe(false);
+  test('an interrupted or paused upload is not working: it waits for you', () => {
+    expect([INTERRUPTED, PAUSED].some(isWorking)).toBe(false);
     expect([UPLOADING, CONVERTING, INDEXING, CLEANUP].every(isWorking)).toBe(true);
     expect(isWorking(COMPLETED) || isWorking(ERROR)).toBe(false);
   });
 
   test('every state is exactly one of: finished, waiting for you, or working', () => {
-    [UPLOADING, INTERRUPTED, CONVERTING, INDEXING, CLEANUP, COMPLETED, ERROR].forEach((status) => {
-      const kinds = [isFinished(status), status === INTERRUPTED, isWorking(status)].filter(Boolean);
+    [UPLOADING, INTERRUPTED, PAUSED, CONVERTING, INDEXING, CLEANUP, COMPLETED, ERROR, CANCELLED].forEach((status) => {
+      const kinds = [isFinished(status), isWaiting(status), isWorking(status)].filter(Boolean);
       expect(kinds).toHaveLength(1);
     });
   });

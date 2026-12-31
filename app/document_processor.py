@@ -1,21 +1,23 @@
-import os
 import glob
+import logging
+import os
 import threading
 import time
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from dataclasses import dataclass
 from datetime import datetime
-from typing import List, Optional
+from typing import Callable, Iterable, List, Optional
 
 import chromadb
 from langchain_chroma import Chroma
-from langchain_core.embeddings import Embeddings
-from langchain_community.document_loaders import TextLoader
-from langchain_text_splitters import Language, RecursiveCharacterTextSplitter
-from langchain_nomic.embeddings import NomicEmbeddings
+from langchain_core.documents import Document
 from llm_config import get_llm
+from local_embeddings import LocalEmbeddings
+
+log = logging.getLogger(__name__)
 
 _COLLECTION_NAME = "documents"
+_ADD_BATCH = 2000          # Chroma refuses more than about 5,000 chunks in one call
 
 # Guards the "check what's already indexed, then add only what's new" sequence
 # so two uploads racing each other don't both decide the same file is new and
@@ -24,32 +26,6 @@ _COLLECTION_NAME = "documents"
 # on-disk SQLite store, not a load-mutate-save-the-whole-thing cycle), so this
 # lock is about avoiding wasted duplicate work, not about preventing corruption.
 _index_lock = threading.Lock()
-
-# Serializes every call into the local embedding model. NomicEmbeddings
-# (inference_mode="local") runs on gpt4all's llama.cpp backend, which is not
-# safe to call from two threads at once - observed firsthand: a chat query's
-# embed_query racing an upload's embed_documents crashed the entire process
-# with `GGML_ASSERT: backend_embd != nullptr`, not just raised a Python
-# exception. Every embedding call in this app - indexing or retrieval - goes
-# through _LockedEmbeddings so that's no longer possible regardless of which
-# code path (upload, chat, LangGraph retriever node) triggers it.
-_embedding_lock = threading.Lock()
-
-
-class _LockedEmbeddings(Embeddings):
-    """Wraps an embeddings model so embed calls are serialized process-wide."""
-
-    def __init__(self, inner):
-        self._inner = inner
-
-    def embed_documents(self, texts):
-        with _embedding_lock:
-            return self._inner.embed_documents(texts)
-
-    def embed_query(self, text):
-        with _embedding_lock:
-            return self._inner.embed_query(text)
-
 
 # Serializes construction of chromadb clients. chromadb caches System
 # objects process-wide by path (SharedSystemClient), and building the first
@@ -75,12 +51,9 @@ def _get_vectorstore(chroma_db_path: str) -> Chroma:
     Returns:
         Chroma vectorstore instance
     """
-    embedding_model = _LockedEmbeddings(
-        NomicEmbeddings(model="nomic-embed-text-v1.5", inference_mode="local")
-    )
     with _vectorstore_lock:
         client = chromadb.PersistentClient(path=chroma_db_path)
-        return Chroma(client=client, collection_name=_COLLECTION_NAME, embedding_function=embedding_model)
+        return Chroma(client=client, collection_name=_COLLECTION_NAME, embedding_function=LocalEmbeddings())
 
 
 def clear_vectorstore_cache() -> None:
@@ -98,6 +71,20 @@ def clear_vectorstore_cache() -> None:
         chromadb.api.client.SharedSystemClient.clear_system_cache()
 
 
+def _text_splitter(markdown: bool = False, **options):
+    """The splitter that cuts a document into pieces, at its headings first when `markdown`."""
+    # Imported here because it loads torch and nltk: seconds that starting the server shouldn't have to wait for
+    from langchain_text_splitters import Language, RecursiveCharacterTextSplitter
+    if markdown:
+        return RecursiveCharacterTextSplitter.from_language(Language.MARKDOWN, **options)
+    return RecursiveCharacterTextSplitter(**options)
+
+
+def warm_up() -> None:
+    """Load what the first search or upload needs, so that one doesn't wait for it."""
+    _text_splitter()
+
+
 def has_documents(chroma_db_path: str) -> bool:
     """
     Whether any documents are currently indexed.
@@ -108,9 +95,11 @@ def has_documents(chroma_db_path: str) -> bool:
     Returns:
         True if at least one chunk is indexed
     """
+    # Opening a Chroma client creates the folder, so a chat with no documents must not get that far
+    if not os.path.isdir(chroma_db_path):
+        return False
     vectorstore = _get_vectorstore(chroma_db_path)
-    result = vectorstore.get(include=[])
-    return len(result["ids"]) > 0
+    return len(vectorstore.get(limit=1, include=[])["ids"]) > 0
 
 
 def list_documents(chroma_db_path: str, files_path: str) -> List[dict]:
@@ -124,24 +113,22 @@ def list_documents(chroma_db_path: str, files_path: str) -> List[dict]:
     Returns:
         List of dicts with 'name', 'chunk_count', and 'uploaded_at' keys
     """
+    if not os.path.isdir(chroma_db_path):
+        return []
     vectorstore = _get_vectorstore(chroma_db_path)
     result = vectorstore.get(include=["metadatas"])
 
-    chunk_counts: dict = {}
-    for metadata in result["metadatas"]:
-        source = metadata.get('file_name', 'Unknown')
-        chunk_counts[source] = chunk_counts.get(source, 0) + 1
+    # By file name, not path: a copied chat's chunks still name the folder they were copied from
+    chunk_counts = Counter(os.path.basename(metadata.get('file_name') or 'Unknown') for metadata in result["metadatas"])
 
     documents = []
-    for source, count in chunk_counts.items():
-        name = os.path.basename(source)
-        if name.endswith('.md'):
-            name = name[:-3]
+    for file_name, count in chunk_counts.items():
+        own_file = os.path.join(files_path, file_name)
         uploaded_at = ""
-        if os.path.exists(source):
-            uploaded_at = datetime.fromtimestamp(os.path.getmtime(source)).isoformat()
+        if os.path.exists(own_file):
+            uploaded_at = datetime.fromtimestamp(os.path.getmtime(own_file)).isoformat()
         documents.append({
-            'name': name,
+            'name': _display_name(file_name),
             'chunk_count': count,
             'uploaded_at': uploaded_at
         })
@@ -165,6 +152,8 @@ def delete_document(name: str, chroma_db_path: str, files_path: str) -> bool:
     Returns:
         True if the document was found and deleted, False if it wasn't found
     """
+    if not os.path.isdir(chroma_db_path):
+        return False
     target_filename = f"{name}.md"
     vectorstore = _get_vectorstore(chroma_db_path)
 
@@ -173,12 +162,7 @@ def delete_document(name: str, chroma_db_path: str, files_path: str) -> bool:
     # baked into its copied Chroma metadata, so this chat's own files_path
     # never equals what's stored there even though the document is present.
     with _index_lock:
-        existing = vectorstore.get(include=["metadatas"])
-        ids_to_delete = [
-            id_ for id_, metadata in zip(existing["ids"], existing["metadatas"])
-            if os.path.basename(metadata.get("file_name", "")) == target_filename
-        ]
-
+        ids_to_delete = _chunk_ids_of(vectorstore, {target_filename})
         if not ids_to_delete:
             return False
 
@@ -189,27 +173,6 @@ def delete_document(name: str, chroma_db_path: str, files_path: str) -> bool:
         os.remove(target_path)
 
     return True
-
-
-def get_retriever(chroma_db_path: str = "chroma_db", top_k: int = 3):
-    """
-    Get a retriever over the existing Chroma collection for querying.
-
-    Args:
-        chroma_db_path: Path where the Chroma database is stored
-        top_k: Number of top documents to retrieve
-
-    Returns:
-        Configured retriever instance
-
-    Raises:
-        ValueError: if no documents have been indexed yet
-    """
-    if not has_documents(chroma_db_path):
-        raise ValueError(f"No documents found at {chroma_db_path}")
-
-    vectorstore = _get_vectorstore(chroma_db_path)
-    return vectorstore.as_retriever(search_kwargs={"k": top_k})
 
 
 # --- Small-to-big retrieval ---------------------------------------------------------------------------
@@ -248,8 +211,7 @@ class ParentContext:
 
 def _split_into_sections(text: str, size: int = PARENT_CHUNK_SIZE) -> List[tuple]:
     """(start, end) of each section of a Markdown text, in order, without overlap."""
-    splitter = RecursiveCharacterTextSplitter.from_language(
-        Language.MARKDOWN, chunk_size=size, chunk_overlap=0, add_start_index=True,
+    splitter = _text_splitter(markdown=True, chunk_size=size, chunk_overlap=0, add_start_index=True,
     )
     return [(d.metadata["start_index"], d.metadata["start_index"] + len(d.page_content))
             for d in splitter.create_documents([text])]
@@ -404,14 +366,19 @@ def index_documents(
     progress_callback=None,
     splitter: str = "recursive",
     summary_line: bool = True,
+    replace: Iterable[str] = (),
+    ask: Optional[Callable[[str], str]] = None,
+    vectors: Optional[dict] = None,
+    embedding_progress: Optional[Callable[[int, int], None]] = None,
+    before_saving: Optional[Callable[[], None]] = None,
 ):
     """
     Ensure every .md file in md_folder_path is embedded in the Chroma
     collection, adding only whichever files aren't indexed yet.
 
     The slow part - chunking and per-chunk AI summarization - runs without
-    holding any lock, so concurrent chat queries (get_retriever) aren't
-    blocked for the whole indexing duration.
+    holding any lock, so concurrent chat queries aren't blocked for the whole
+    indexing duration.
 
     Args:
         md_folder_path: Path to the folder containing markdown files
@@ -422,48 +389,69 @@ def index_documents(
             invoked after each chunk is summarized, for progress reporting
         splitter: "recursive" cuts at paragraphs, then sentences; "markdown" cuts at headings first
         summary_line: put a model-written summary in front of each chunk (one model call per chunk)
+        replace: names of .md files whose text has just changed. They are indexed again even though the
+            collection has them, and their old chunks are removed once the new ones are in
+        ask: puts a prompt to the model that writes the summaries (default: the app's own provider)
+        vectors: if given, the chunks' vectors are worked out into this dict before anything is saved, and those already
+            in it are used as they are. Keep it to go on later from where a stopped run got to
+        embedding_progress: called as (done, total) before each batch of those vectors
+        before_saving: called once, right before the index is changed
+
+    The three callbacks may raise to stop: until the index is changed there is nothing to undo.
     """
-    print(f"\n--- INDEX_DOCUMENTS START ---")
-    print(f"MD folder path: {md_folder_path}")
-    print(f"Chroma DB path: {chroma_db_path}")
-    print(f"Chunk size: {chunk_size}, overlap: {chunk_overlap}")
-
-    md_files = glob.glob(os.path.join(md_folder_path, "*.md"))
-    print(f"Found {len(md_files)} markdown files: {[os.path.basename(f) for f in md_files]}")
-
+    md_files = sorted(glob.glob(os.path.join(md_folder_path, "*.md")))
     if not md_files:
         raise ValueError(f"No .md files found in {md_folder_path}")
 
     vectorstore = _get_vectorstore(chroma_db_path)
+    replace = {os.path.basename(name) for name in replace}
 
     with _index_lock:
-        result = vectorstore.get(include=["metadatas"])
         # By file name, not path: a chat cloned from another (or branched) has
         # chunks that still name the original's folder.
-        indexed_sources = {os.path.basename(m.get('file_name') or "") for m in result["metadatas"]}
+        indexed = {os.path.basename(m.get('file_name') or "") for m in vectorstore.get(include=["metadatas"])["metadatas"]}
 
-    new_files = [f for f in md_files if os.path.basename(f) not in indexed_sources]
-
+    new_files = [f for f in md_files if os.path.basename(f) not in indexed or os.path.basename(f) in replace]
     if not new_files:
-        print("No new files to index")
-        print(f"--- INDEX_DOCUMENTS END ---\n")
+        log.info("nothing new to index in %s", md_folder_path)
         return
 
-    print(f"Indexing {len(new_files)} new file(s): {[os.path.basename(f) for f in new_files]}")
-    texts = _process_markdown_files(new_files, chunk_size, chunk_overlap, progress_callback, splitter, summary_line)
-
+    log.info("indexing %d file(s): %s", len(new_files), ", ".join(os.path.basename(f) for f in new_files))
+    started = time.time()
+    texts = _process_markdown_files(new_files, chunk_size, chunk_overlap, progress_callback, splitter, summary_line, ask)
     if not texts:
-        raise ValueError("No documents were successfully loaded")
+        raise ValueError("no text was found in " + ", ".join(os.path.basename(f)[:-3] for f in new_files))
+
+    if vectors is not None:
+        vectorstore.embeddings.prepare([chunk.page_content for chunk in texts], vectors, embedding_progress)
+    if before_saving:
+        before_saving()
 
     with _index_lock:
-        vectorstore.add_documents(texts)
-    print(f"Added {len(texts)} chunks from {len(new_files)} new file(s)")
+        outdated = _chunk_ids_of(vectorstore, replace & indexed) if replace & indexed else []
+        added: List[str] = []
+        try:
+            for start in range(0, len(texts), _ADD_BATCH):
+                added += vectorstore.add_documents(texts[start:start + _ADD_BATCH]) or []
+        except Exception:
+            if added:
+                vectorstore.delete(ids=added)       # all of it or none of it
+            raise
+        if outdated:
+            vectorstore.delete(ids=outdated)
+    log.info("indexed %d chunk(s) in %.1fs", len(texts), time.time() - started)
 
-    print(f"--- INDEX_DOCUMENTS END ---\n")
+
+def _chunk_ids_of(vectorstore, file_names) -> List[str]:
+    """The ids of every chunk that came from one of these files (matched by name, see index_documents)."""
+    existing = vectorstore.get(include=["metadatas"])
+    return [id_ for id_, metadata in zip(existing["ids"], existing["metadatas"])
+            if os.path.basename(metadata.get("file_name") or "") in file_names]
 
 
 def _process_markdown_files(md_files: List[str], chunk_size: int, chunk_overlap: int, progress_callback=None,
-                            splitter: str = "recursive", summary_line: bool = True) -> List:
+                            splitter: str = "recursive", summary_line: bool = True,
+                            ask: Optional[Callable[[str], str]] = None) -> List:
     """
     Load, chunk, and contextually summarize a set of markdown files.
 
@@ -477,101 +465,46 @@ def _process_markdown_files(md_files: List[str], chunk_size: int, chunk_overlap:
     Returns:
         List of chunked, summary-enhanced Document objects ready to embed
     """
-    all_documents = []
+    documents = []
+    for md_file in md_files:
+        with open(md_file, "r", encoding="utf-8") as f:
+            documents.append(Document(page_content=f.read(), metadata={"file_name": md_file}))
 
-    file_load_start = time.time()
-    for i, md_file in enumerate(md_files):
-        print(f"Processing file {i+1}/{len(md_files)}: {os.path.basename(md_file)}")
-        try:
-            loader = TextLoader(md_file, encoding='utf-8')
-            documents = loader.load()
+    options = {"chunk_size": chunk_size, "chunk_overlap": chunk_overlap, "add_start_index": True}
+    texts = _text_splitter(markdown=splitter == "markdown", **options).split_documents(documents)
 
-            for doc in documents:
-                doc_size = len(doc.page_content)
-                doc.metadata.update({
-                    'file_name': md_file,
-                    'source_file': md_file
-                })
-                print(f"  - Document loaded: {doc_size} characters")
-
-            all_documents.extend(documents)
-            print(f"  - Completed: {os.path.basename(md_file)} ({len(documents)} document(s))")
-
-        except Exception as e:
-            print(f"  ERROR loading {md_file}: {e}")
-            continue
-
-    file_load_time = time.time() - file_load_start
-    print(f"All files loaded in {file_load_time:.3f}s (total docs: {len(all_documents)})")
-
-    if not all_documents:
-        return []
-
-    print("Splitting documents into chunks...")
-    split_start = time.time()
-    if splitter == "markdown":
-        text_splitter = RecursiveCharacterTextSplitter.from_language(
-            Language.MARKDOWN, chunk_size=chunk_size, chunk_overlap=chunk_overlap, add_start_index=True)
-    else:
-        text_splitter = RecursiveCharacterTextSplitter(
-            chunk_size=chunk_size,
-            chunk_overlap=chunk_overlap,
-            add_start_index=True
-        )
-    texts = text_splitter.split_documents(all_documents)
-    split_time = time.time() - split_start
-    print(f"Document splitting completed in {split_time:.3f}s ({len(texts)} chunks created)")
-
-    print("Enhancing chunks with AI-generated summaries...")
-    summary_start = time.time()
+    # Taken before any summary is added, so a chunk's neighbours are the document's own words
+    originals = [(chunk.metadata["file_name"], chunk.page_content) for chunk in texts]
     for i, chunk in enumerate(texts):
-        surrounding_chunks = texts[max(0, i-1):i] + texts[i+1:i+2]
-        surrounding_text = "\n\n".join([c.page_content for c in surrounding_chunks])
-
-        amount = len(texts)
-        chunk_start = time.time()
-        print(f"Processing chunk {i+1}/{amount} from {os.path.basename(chunk.metadata['source_file'])}")
-
-        summary = _generate_summary_with_ollama(
-            chunk.page_content,
-            surrounding_text,
-            chunk.metadata['source_file']
-        ) if summary_line else ""
-        chunk_time = time.time() - chunk_start
-
-        original_size = len(chunk.page_content)
+        file_name, content = originals[i]
+        if summary_line:
+            around = originals[max(0, i - 1):i] + originals[i + 1:i + 2]
+            surrounding = "\n\n".join(text for name, text in around if name == file_name)
+            chunk.page_content = f"{_summarize_chunk(content, surrounding, os.path.basename(file_name), ask)}\n{content}"
         chunk.metadata = {
-            'file_name': chunk.metadata.get('source_file', 'Unknown'),
-            'word_count': len(chunk.page_content.split()),
+            'file_name': file_name,
+            'word_count': len(content.split()),
             # Preserved so the frontend can highlight the exact source span -
             # start_index comes from RecursiveCharacterTextSplitter(add_start_index=True)
-            # and refers to the original (pre-summary) chunk text below.
+            # and refers to the original (pre-summary) chunk text.
             'start_index': chunk.metadata.get('start_index', 0),
-            'chunk_length': original_size,
+            'chunk_length': len(content),
         }
-
-        if summary_line:
-            chunk.page_content = f"{summary}\n{chunk.page_content}"
-        enhanced_size = len(chunk.page_content)
-        print(f"  - Summary generated in {chunk_time:.3f}s (size: {original_size} → {enhanced_size} chars)")
-
+        log.debug("chunk %d/%d of %s", i + 1, len(texts), os.path.basename(file_name))
         if progress_callback:
-            progress_callback(i + 1, amount, os.path.basename(chunk.metadata['file_name']))
-
-    summary_time = time.time() - summary_start
-    print(f"All chunk summaries completed in {summary_time:.3f}s")
-
+            progress_callback(i + 1, len(texts), os.path.basename(file_name))
     return texts
 
 
-def _generate_summary_with_ollama(chunk_text, surrounding_text, file_name):
+def _summarize_chunk(chunk_text, surrounding_text, file_name, ask=None):
     """
-    Generate a summary for a text chunk using configured LLM (OpenAI or Ollama).
+    Generate a summary for a text chunk using the configured LLM.
 
     Args:
         chunk_text: The text chunk to summarize
         surrounding_text: Text from surrounding chunks for context
         file_name: Name of the source file
+        ask: puts a prompt to a model and returns its text (default: the app's own provider)
 
     Returns:
         Generated summary string
@@ -590,6 +523,9 @@ def _generate_summary_with_ollama(chunk_text, surrounding_text, file_name):
 
     Please provide a concise summary of the chunk content in the context of the surrounding chunks and the file name. Do not include any additional information or formatting.
     """
+
+    if ask is not None:
+        return ask(prompt)
 
     llm = get_llm(
         temperature=0.1,

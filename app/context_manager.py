@@ -8,12 +8,15 @@ module is the logic on top - building the history passed to the generator,
 recording finished turns, and the compact / keep-only operations.
 """
 
+import logging
 import uuid
 from datetime import datetime
 from typing import List, Optional, Tuple
 
 import chat_manager
 from llm_prompts import chain_args, get_context_compactor, get_topic_matcher, parse_topic_match
+
+log = logging.getLogger(__name__)
 
 # A long past answer would crowd the retrieved documents out of a small
 # local model's context window, so each past answer is clipped to this many
@@ -376,7 +379,7 @@ def maybe_auto_compact(chat_id: str) -> bool:
             return False
         return compact_overflow(chat_id)["folded"] > 0
     except Exception as e:
-        print(f"WARNING: auto-compact failed: {e}")
+        log.warning("auto-compact failed: %s", e)
         return False
 
 

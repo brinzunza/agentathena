@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { MoonIcon, SunIcon } from './Icons';
-import { buildChatTree } from '../branches';
+import { MAX_CHAT_NAME, buildChatTree } from '../branches';
 
 function Sidebar({
   chats,
@@ -18,6 +18,7 @@ function Sidebar({
   onOpenSearch,
   contextUsage,
   onOpenAgent,
+  onOpenExperiments,
   terminalOpen,
   onToggleTerminal,
   infoPanelOpen,
@@ -110,6 +111,14 @@ function Sidebar({
               className={`chat-list-item ${chat.id === activeChatId ? 'active' : ''} ${depth > 0 ? 'chat-list-branch' : ''}`}
               style={depth > 0 ? { marginLeft: Math.min(depth, 4) * 14 } : undefined}
               onClick={() => onSwitchChat(chat.id)}
+              onKeyDown={(e) => {
+                if (e.key !== 'Enter' && e.key !== ' ') return;
+                e.preventDefault();
+                onSwitchChat(chat.id);
+              }}
+              role="button"
+              tabIndex={0}
+              aria-current={chat.id === activeChatId ? 'true' : undefined}
               title={chat.name}
               {...(knownChats.current && !knownChats.current.has(chat.id)
                 ? { 'data-new': '', onAnimationEnd: () => knownChats.current.add(chat.id) }
@@ -140,6 +149,9 @@ function Sidebar({
             <div className="sidebar-label">session</div>
             <button onClick={onOpenAgent} className="nav-item">
               settings
+            </button>
+            <button onClick={onOpenExperiments} className="nav-item" title="measure the agent and try other settings">
+              experiments
             </button>
             <button
               onClick={onToggleTerminal}
@@ -183,7 +195,7 @@ function Sidebar({
                 <input
                   className="field-input"
                   value={draftName}
-                  maxLength={80}
+                  maxLength={MAX_CHAT_NAME}
                   autoFocus
                   onFocus={(e) => e.target.select()}
                   aria-label="chat name"

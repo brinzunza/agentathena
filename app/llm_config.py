@@ -12,12 +12,17 @@ Anthropic that has a key wins, and with no key at all it's Ollama. Keys and
 the choice are read at call time, so changing them applies without a restart.
 """
 
+import logging
 import os
-from dotenv import load_dotenv, find_dotenv
+import re
+
+from dotenv import find_dotenv, load_dotenv
 from langchain_core.language_models.chat_models import BaseChatModel
 
 # Load environment variables from .env file
 load_dotenv()
+
+log = logging.getLogger(__name__)
 
 _PROVIDER_ENV = "LLM_PROVIDER"
 
@@ -38,6 +43,10 @@ CLOUD_PROVIDERS = {
 }
 ALL_PROVIDERS = tuple(CLOUD_PROVIDERS) + ("ollama",)
 
+# Without it a small model at temperature 0 gets stuck: llama3.2 listing names from a document repeated the same few
+# lines until its output limit, and with it didn't. repetition.py catches what still slips through.
+OLLAMA_REPEAT_PENALTY = 1.1
+
 
 def _env_file_path() -> str:
     """Path to the .env file, creating one alongside it if none exists yet."""
@@ -45,24 +54,27 @@ def _env_file_path() -> str:
     return path or os.path.join(os.path.dirname(__file__), "..", ".env")
 
 
+def _sets(name: str):
+    """Matches a .env line that sets NAME, however it is written: NAME=x, NAME = x, export NAME=x."""
+    return re.compile(rf"^\s*(?:export\s+)?{re.escape(name)}\s*=")
+
+
 def _write_env_value(name: str, value: str) -> None:
-    """Set NAME=value in .env (replacing any existing line) and in this process."""
+    """Set NAME=value in .env (in place of whichever lines set it now) and in this process."""
+    if re.search(r"[\r\n\0]", value):
+        raise ValueError("a setting can't contain a line break")
     path = _env_file_path()
     lines = []
     if os.path.exists(path):
         with open(path, "r", encoding="utf-8") as f:
             lines = f.readlines()
 
-    replaced = False
-    for i, line in enumerate(lines):
-        if line.strip().startswith(f"{name}="):
-            lines[i] = f"{name}={value}\n"
-            replaced = True
-            break
-    if not replaced:
-        if lines and not lines[-1].endswith("\n"):
-            lines[-1] += "\n"
-        lines.append(f"{name}={value}\n")
+    existing = [i for i, line in enumerate(lines) if _sets(name).match(line)]
+    if lines and not lines[-1].endswith("\n"):
+        lines[-1] += "\n"
+    # The last line that sets a name is the one that counts, so any others would only mislead
+    lines[existing[0] if existing else len(lines):(existing[0] + 1) if existing else len(lines)] = [f"{name}={value}\n"]
+    lines = [line for i, line in enumerate(lines) if i not in existing[1:]]
 
     with open(path, "w", encoding="utf-8") as f:
         f.writelines(lines)
@@ -76,7 +88,7 @@ def _remove_env_value(name: str) -> None:
     if os.path.exists(path):
         with open(path, "r", encoding="utf-8") as f:
             lines = f.readlines()
-        lines = [line for line in lines if not line.strip().startswith(f"{name}=")]
+        lines = [line for line in lines if not _sets(name).match(line)]
         with open(path, "w", encoding="utf-8") as f:
             f.writelines(lines)
 
@@ -275,7 +287,7 @@ def get_llm(temperature: float = 0, streaming: bool = True, provider: str | None
         info = CLOUD_PROVIDERS["openai"]
         model_name = model or os.getenv(info["model_env"], info["default_model"])
 
-        print(f"🌐 Using OpenAI API with model: {model_name}")
+        log.debug("model: OpenAI %s", model_name)
 
         # Filter out Ollama-specific parameters that OpenAI doesn't support
         openai_kwargs = {k: v for k, v in kwargs.items()
@@ -302,7 +314,7 @@ def get_llm(temperature: float = 0, streaming: bool = True, provider: str | None
         info = CLOUD_PROVIDERS["anthropic"]
         model_name = model or os.getenv(info["model_env"], info["default_model"])
 
-        print(f"🌐 Using Anthropic API with model: {model_name}")
+        log.debug("model: Anthropic %s", model_name)
 
         anthropic_kwargs = {k: v for k, v in kwargs.items()
                             if k not in ['num_predict', 'num_ctx']}
@@ -323,10 +335,10 @@ def get_llm(temperature: float = 0, streaming: bool = True, provider: str | None
 
     model_name = model or os.getenv("OLLAMA_MODEL", "llama3.2:latest")
 
-    print(f"🏠 Using local Ollama with model: {model_name}")
+    log.debug("model: Ollama %s", model_name)
 
     # Map common kwargs to Ollama-specific parameters
-    ollama_kwargs = dict(sampling)
+    ollama_kwargs = {**sampling, "repeat_penalty": OLLAMA_REPEAT_PENALTY}
     if 'num_predict' in kwargs:
         ollama_kwargs['num_predict'] = kwargs['num_predict']
     if max_tokens:

@@ -1,43 +1,88 @@
-from fastapi import FastAPI, HTTPException, UploadFile, File, BackgroundTasks, Request, Query, Body
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
-from starlette.background import BackgroundTask
-from pydantic import BaseModel, Field
-from typing import Any, List, Optional, Dict, Literal
+"""Athena's HTTP API. The work is done by the modules in app/; this file maps requests onto them."""
+
+import contextlib
+import json
+import logging
 import os
 import shutil
-import time
-import json
-import traceback
 import sys
-import uuid
+import threading
+from typing import Any, Dict, List, Literal, Optional
 
-# Add the app directory to the path to import existing modules
+from fastapi import BackgroundTasks, Body, FastAPI, HTTPException, Query, Request
+from fastapi.concurrency import run_in_threadpool
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from pydantic import BaseModel, Field
+from starlette.background import BackgroundTask
+
+# The app's modules live in app/, beside this folder
 sys.path.append(os.path.join(os.path.dirname(__file__), '..', 'app'))
 
-from pdf_converter import pdf_to_markdown
-from retrieval import ConfiguredRetriever, context_text, preview as preview_retrieval
-from document_processor import index_documents, list_documents, delete_document, has_documents, clear_vectorstore_cache
-from qa_workflow import build_graph as build_qa_graph
-import chat_manager
-import index_state
-import settings_schema
-import context_manager
-import branches
+import agent_runtime
 import agent_tools
 import approvals
-import research
-import uploads
-import processing_status as pstatus
-import ollama_runner
-import titles
-from agent import preview_prompt, run_agent
-from turns import TurnRecorder, settle_interrupted_replies
-from redaction import redact
+import branches
+import chat_manager
+import context_manager
+import document_jobs
+import index_state
 import llm_config
 import llm_errors
+import logging_setup
+import ollama_runner
+import processing_status as pstatus
+import research
+import runtime_routes
+import settings_schema
+import titles
+import uploads
+from agent import preview_prompt, run_agent
+from chat_manager import ChatNotFound
+from document_jobs import (
+    in_progress_upload_chat_ids,
+    process_documents_background,
+    reindex_background,
+    upload_progress,
+)
+from document_processor import clear_vectorstore_cache, delete_document, has_documents, list_documents, warm_up
+from qa_workflow import classic_events
+from redaction import redact
+from retrieval import preview as preview_retrieval
+from turns import TurnRecorder, settle_interrupted_replies
 
-app = FastAPI(title="AI Assistant API", version="1.0.0")
+logging_setup.configure()
+log = logging.getLogger("athena")
+
+# What a previous run may have left half done, put right before the first request
+_HOUSEKEEPING = (
+    ("abandoned upload(s) removed", uploads.cleanup_stale),
+    ("unfinished branch(es) removed", chat_manager.discard_unfinished_chats),
+    ("chat(s) had PDFs left over from interrupted processing", document_jobs.discard_leftover_pdfs),
+    ("interrupted reply(ies) settled", settle_interrupted_replies),
+    ("interrupted research job(s) marked", research.recover_interrupted),
+)
+
+
+def tidy_up() -> None:
+    """Run every housekeeping task. One failing must not keep the others, or the server, from starting."""
+    for what, task in _HOUSEKEEPING:
+        try:
+            count = task()
+            if count:
+                log.info("%d %s", count, what)
+        except Exception:
+            log.exception("housekeeping failed (%s)", what)
+
+
+@contextlib.asynccontextmanager
+async def lifespan(_app: FastAPI):
+    tidy_up()
+    threading.Thread(target=warm_up, name="warm-up", daemon=True).start()
+    yield
+
+
+app = FastAPI(title="Athena API", version="1.0.0", lifespan=lifespan)
 
 # CORS middleware to allow React frontend
 app.add_middleware(
@@ -48,11 +93,15 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Upload progress tracking - upload_id is globally unique (uuid4), so this
-# doesn't need to be scoped by chat_id to work correctly. Each entry also
-# records which chat it belongs to, so create_chat() can refuse to clone a
-# chat that's mid-upload.
-upload_progress: Dict[str, Dict] = {}
+# Evaluation sets, experiments, prices and the monitor (registered first, so the app's catch-all route can't shadow them)
+app.include_router(runtime_routes.router)
+
+
+@app.exception_handler(ChatNotFound)
+async def chat_not_found(_request: Request, error: ChatNotFound):
+    """Any route that is given a chat that doesn't exist answers 404"""
+    return JSONResponse({"detail": str(error)}, status_code=404)
+
 
 # Pydantic models for request/response
 class ChatMessage(BaseModel):
@@ -70,10 +119,6 @@ class UndoTurnRequest(BaseModel):
 
 class CompactContextRequest(BaseModel):
     focus: str = ""
-
-class ChatResponse(BaseModel):
-    content: str
-    response_time: float
 
 class StatusResponse(BaseModel):
     status: str
@@ -104,6 +149,9 @@ class UploadProgress(BaseModel):
     current_file: Optional[str] = None
     total_files: int = 0
     processed_files: int = 0
+    files: List[str] = []           # the names of the uploaded files
+    stopping: Optional[str] = None  # "pause" or "cancel" from when it was asked for until the job gets to it
+    stoppable: bool = False         # whether it can be paused or cancelled (not once the index is being changed)
 
 class DocumentInfo(BaseModel):
     name: str
@@ -171,19 +219,39 @@ def get_database_status(chroma_db_path: str, files_path: str):
     file_count = len(list_documents(chroma_db_path, files_path)) if exists else 0
     return DatabaseStatus(exists=exists, file_count=file_count)
 
-def in_progress_upload_chat_ids():
-    """Chat ids with an upload currently converting/indexing/uploading"""
-    return {
-        v["chat_id"] for v in upload_progress.values()
-        if v.get("chat_id") and pstatus.is_active(v)
-    }
+@contextlib.contextmanager
+def reporting(action: str):
+    """Turn what goes wrong inside into an HTTP error: a bad request (ValueError) is a 400, anything else a logged 500"""
+    try:
+        yield
+    except (HTTPException, ChatNotFound):
+        raise
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        log.exception("failed to %s", action)
+        raise HTTPException(status_code=500, detail=f"failed to {action}: {e}")
+
+@contextlib.contextmanager
+def reporting_llm(action: str):
+    """The same for work that asks a model: the detail is {message, code}, so the browser can offer the right fix"""
+    try:
+        yield
+    except (HTTPException, ChatNotFound):
+        raise
+    except Exception as e:
+        log.exception("failed to %s", action)
+        code, message = classify_llm_error(e)
+        raise HTTPException(status_code=500, detail={"message": f"failed to {action}: {message}", "code": code})
+
+def refuse_while_processing(chat_id: str) -> None:
+    """409 while the chat's documents are being worked on: changing them underneath would corrupt the index"""
+    if chat_id in in_progress_upload_chat_ids():
+        raise HTTPException(status_code=409, detail="documents are being processed for this chat. try again when that finishes.")
 
 def resolve_chat_paths(chat_id: str):
-    """get_chat_paths, translating a missing chat into a 404"""
-    try:
-        return chat_manager.get_chat_paths(chat_id)
-    except ValueError:
-        raise HTTPException(status_code=404, detail=f"chat not found: {chat_id}")
+    """A chat's (index, files) folders. Raises ChatNotFound, which becomes a 404"""
+    return chat_manager.get_chat_paths(chat_id)
 
 def classify_llm_error(error: Exception):
     """
@@ -192,132 +260,6 @@ def classify_llm_error(error: Exception):
     """
     failure = llm_errors.classify(error, llm_config.get_model_info()["provider"], sys.executable)
     return failure.code, failure.message
-
-def describe_llm_error(error: Exception) -> str:
-    """Just the plain-language message from classify_llm_error"""
-    return classify_llm_error(error)[1]
-
-def settings_of_job(upload_id: str) -> Dict[str, Any]:
-    """The chat settings a background job works under (the app's defaults for a job with no chat)"""
-    chat_id = upload_progress.get(upload_id, {}).get("chat_id")
-    try:
-        return chat_manager.get_config(chat_id) if chat_id else settings_schema.defaults()
-    except ValueError:
-        return settings_schema.defaults()
-
-def indexing_options(settings: Dict[str, Any]) -> Dict[str, Any]:
-    """index_documents' arguments for a chat's chunking settings"""
-    return {"chunk_size": settings["chunk_size"], "chunk_overlap": settings["chunk_overlap"],
-            "splitter": settings["chunk_splitter"], "summary_line": settings["chunk_summary_line"]}
-
-def process_documents_background(upload_id: str, file_paths: List[str], chroma_db_path: str, files_path: str):
-    """Background task to process uploaded documents"""
-    stage = pstatus.CONVERTING
-    try:
-        total_files = len(file_paths)
-        print(f"\n=== BACKGROUND PROCESSING START (ID: {upload_id}) ===")
-
-        # Stage 1: Convert PDFs to markdown
-        upload_progress[upload_id].update({
-            "status": pstatus.CONVERTING,
-            "progress": 10,
-            "message": "converting PDFs to markdown",
-            "current_file": None,
-            "processed_files": 0
-        })
-
-        print("Converting PDFs to markdown...")
-        conversion_start = time.time()
-        for i, pdf_path in enumerate(file_paths):
-            filename = os.path.basename(pdf_path)
-            print(f"Converting PDF {i+1}/{total_files}: {filename}")
-
-            upload_progress[upload_id]["current_file"] = filename
-            upload_progress[upload_id]["processed_files"] = i
-            upload_progress[upload_id]["progress"] = 10 + int((i / total_files) * 40)
-
-            pdf_to_markdown(pdf_path, output_dir=files_path)
-            print(f"  - Converted: {filename}")
-
-        conversion_time = time.time() - conversion_start
-        print(f"PDF conversion completed in {conversion_time:.3f}s")
-
-        # Stage 2: Build vector database
-        stage = pstatus.INDEXING
-        upload_progress[upload_id].update({
-            "status": pstatus.INDEXING,
-            "progress": 50,
-            "message": "building vector database",
-            "current_file": None,
-            "processed_files": total_files
-        })
-
-        def indexing_progress(current_chunk, total_chunks, file_name):
-            pct = int((current_chunk / total_chunks) * 40) if total_chunks else 0
-            upload_progress[upload_id].update({
-                "status": pstatus.INDEXING,
-                "progress": 50 + pct,
-                "message": f"summarizing chunk {current_chunk}/{total_chunks}",
-                "current_file": file_name,
-                "processed_files": total_files
-            })
-
-        print("Building vector database...")
-        db_start = time.time()
-        settings = settings_of_job(upload_id)
-        index_documents(files_path, chroma_db_path, progress_callback=indexing_progress, **indexing_options(settings))
-        index_state.record(chroma_db_path, [os.path.basename(p).replace(".pdf", ".md") for p in file_paths], settings)
-        db_time = time.time() - db_start
-        print(f"Vector database updated in {db_time:.3f}s")
-
-        # Stage 3: Cleanup - delete PDF files to save storage
-        stage = pstatus.CLEANUP
-        upload_progress[upload_id].update({
-            "status": pstatus.CLEANUP,
-            "progress": 90,
-            "message": "cleaning up temporary files",
-            "current_file": None,
-            "processed_files": total_files
-        })
-
-        print("Cleaning up PDF files...")
-        cleanup_start = time.time()
-        deleted_count = 0
-        for pdf_path in file_paths:
-            try:
-                if os.path.exists(pdf_path):
-                    file_size = os.path.getsize(pdf_path)
-                    os.remove(pdf_path)
-                    deleted_count += 1
-                    print(f"  - Deleted: {os.path.basename(pdf_path)} ({file_size:,} bytes)")
-            except Exception as e:
-                print(f"  - Warning: Could not delete {os.path.basename(pdf_path)}: {str(e)}")
-
-        cleanup_time = time.time() - cleanup_start
-        print(f"Cleanup completed in {cleanup_time:.3f}s ({deleted_count}/{total_files} files deleted)")
-
-        # Complete
-        upload_progress[upload_id].update({
-            "status": pstatus.COMPLETED,
-            "progress": 100,
-            "message": f"successfully processed {total_files} files",
-            "current_file": None,
-            "processed_files": total_files
-        })
-        pstatus.finish(upload_progress[upload_id])
-
-        print(f"=== BACKGROUND PROCESSING COMPLETE (ID: {upload_id}) ===\n")
-
-    except Exception as e:
-        print(f"ERROR in background processing: {str(e)}")
-        traceback.print_exc()
-        # Keep how far it got, and say which stage failed
-        upload_progress[upload_id].update({
-            "status": pstatus.ERROR,
-            "message": pstatus.failure_message(stage, e),
-            "current_file": None,
-        })
-        pstatus.finish(upload_progress[upload_id])
 
 
 # API Routes
@@ -346,12 +288,12 @@ def api_key_status() -> ApiKeyStatus:
     )
 
 @app.get("/settings/api-key")
-async def get_api_key_status():
+def get_api_key_status():
     """Report which provider is active and each cloud provider's key state"""
     return api_key_status()
 
 @app.post("/settings/api-key")
-async def set_api_key(request: SetApiKeyRequest):
+def set_api_key(request: SetApiKeyRequest):
     """Set (or replace) a provider's API key and switch to it, applied immediately without a restart"""
     key = request.api_key.strip()
     if not key:
@@ -361,38 +303,27 @@ async def set_api_key(request: SetApiKeyRequest):
         raise HTTPException(status_code=400, detail="that doesn't look like a Claude key. they start with sk-ant-")
     if request.provider == "openai" and key.startswith("sk-ant-"):
         raise HTTPException(status_code=400, detail="that's a Claude key. add it under Claude instead")
-    try:
+    with reporting("save api key"):
         llm_config.set_api_key(key, request.provider)
-    except Exception as e:
-        traceback.print_exc()
-        raise HTTPException(status_code=500, detail=f"failed to save api key: {str(e)}")
     return api_key_status()
 
 @app.delete("/settings/api-key")
-async def remove_api_key(provider: Optional[Literal["openai", "anthropic"]] = None):
+def remove_api_key(provider: Optional[Literal["openai", "anthropic"]] = None):
     """Remove a provider's key (the active one by default); another provider with a key, or local Ollama, takes over immediately"""
-    try:
+    with reporting("remove api key"):
         llm_config.clear_api_key(provider)
-    except Exception as e:
-        traceback.print_exc()
-        raise HTTPException(status_code=500, detail=f"failed to remove api key: {str(e)}")
     return api_key_status()
 
 @app.post("/settings/provider")
-async def set_provider(request: SetProviderRequest):
+def set_provider(request: SetProviderRequest):
     """Choose which provider answers: OpenAI, Claude, or local Ollama (keys are kept either way)"""
-    try:
+    with reporting("switch provider"):
         llm_config.set_active_provider(request.provider)
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
-    except Exception as e:
-        traceback.print_exc()
-        raise HTTPException(status_code=500, detail=f"failed to switch provider: {str(e)}")
     return api_key_status()
 
 
 @app.get("/settings/ollama-models")
-async def get_ollama_models():
+def get_ollama_models():
     """The chat models installed in local Ollama, and which one is selected"""
     models = llm_config.list_ollama_models()
     return {
@@ -411,28 +342,20 @@ def start_ollama():
 
 
 @app.post("/settings/ollama-model")
-async def set_ollama_model(request: SetOllamaModelRequest):
+def set_ollama_model(request: SetOllamaModelRequest):
     """Choose which installed Ollama model answers"""
-    try:
+    with reporting("save model"):
         llm_config.set_ollama_model(request.model)
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
-    except Exception as e:
-        traceback.print_exc()
-        raise HTTPException(status_code=500, detail=f"failed to save model: {str(e)}")
     return api_key_status()
 
 
 # --- Chat management ---
 
 @app.get("/chats")
-async def get_chats():
+def get_chats():
     """List all chats with their document counts"""
-    try:
+    with reporting("list chats"):
         return [ChatInfo(**c) for c in chat_manager.list_chats()]
-    except Exception as e:
-        traceback.print_exc()
-        raise HTTPException(status_code=500, detail=f"failed to list chats: {str(e)}")
 
 @app.get("/chats/search")
 def search_chats(q: str = ""):
@@ -441,99 +364,65 @@ def search_chats(q: str = ""):
     return {"query": query, "results": chat_manager.search_chats(query)}
 
 @app.post("/chats")
-async def create_chat(request: CreateChatRequest):
+def create_chat(request: CreateChatRequest):
     """Create a new chat, empty or cloned from an existing one's documents"""
-    try:
-        chat = chat_manager.create_chat(
-            request.name,
-            copy_from=request.copy_from,
-            in_progress_upload_chat_ids=in_progress_upload_chat_ids()
-        )
-        return ChatInfo(**chat)
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
-    except Exception as e:
-        traceback.print_exc()
-        raise HTTPException(status_code=500, detail=f"failed to create chat: {str(e)}")
+    with reporting("create chat"):
+        return ChatInfo(**chat_manager.create_chat(
+            request.name, copy_from=request.copy_from, in_progress_upload_chat_ids=in_progress_upload_chat_ids()))
 
 @app.patch("/chats/{chat_id}")
 def rename_chat(chat_id: str, request: RenameChatRequest):
     """Rename a chat"""
-    try:
+    with reporting("rename chat"):
         chat_manager.rename_chat(chat_id, request.name)
-        chat = next(c for c in chat_manager.list_chats() if c["id"] == chat_id)
-    except ValueError as e:
-        raise HTTPException(status_code=404 if "not found" in str(e) else 400, detail=str(e))
-    return ChatInfo(**chat)
+        return ChatInfo(**chat_manager.get_chat(chat_id))
 
 @app.post("/chats/{chat_id}/branch")
 def branch_chat(chat_id: str, request: Optional[BranchRequest] = None):
     """Fork a chat: the branch carries on from a snapshot of its messages, memory and documents"""
     request = request or BranchRequest()
-    try:
-        chat = branches.create_branch(
-            chat_id, request.name, request.at_index,
-            in_progress_upload_chat_ids=in_progress_upload_chat_ids(),
-        )
-    except ValueError as e:
-        raise HTTPException(status_code=404 if "not found" in str(e) else 400, detail=str(e))
-    except Exception as e:
-        traceback.print_exc()
-        raise HTTPException(status_code=500, detail=f"failed to branch chat: {str(e)}")
-    return ChatInfo(**chat)
+    with reporting("branch chat"):
+        return ChatInfo(**branches.create_branch(
+            chat_id, request.name, request.at_index, in_progress_upload_chat_ids=in_progress_upload_chat_ids()))
 
 @app.post("/chats/{chat_id}/merge")
 def merge_branch(chat_id: str, request: MergeRequest):
     """Merge a branch back into the chat it came from"""
     resolve_chat_paths(chat_id)
-    try:
-        return branches.merge_into_parent(
-            chat_id, request.mode, request.message_indexes, request.focus, request.delete_branch
-        )
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
-    except Exception as e:
-        traceback.print_exc()
-        code, message_text = classify_llm_error(e)
-        raise HTTPException(status_code=500, detail={"message": f"failed to merge branch: {message_text}", "code": code})
+    with reporting_llm("merge branch"):
+        try:
+            return branches.merge_into_parent(
+                chat_id, request.mode, request.message_indexes, request.focus, request.delete_branch)
+        except ChatNotFound:
+            raise
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
 
 @app.delete("/chats/{chat_id}")
-async def remove_chat(chat_id: str):
+def remove_chat(chat_id: str):
     """Delete a chat and all its documents"""
-    try:
-        deleted = chat_manager.delete_chat(chat_id)
+    resolve_chat_paths(chat_id)
+    with reporting("delete chat"):
+        # Whatever is still working for this chat is told to stop first
+        document_jobs.chat_deleted(chat_id)
+        research.cancel_chat(chat_id)
+        agent_runtime.cancel_chat(chat_id)
+        chat_manager.delete_chat(chat_id)
         approvals.forget_chat(chat_id)
-        if not deleted:
-            raise HTTPException(status_code=404, detail=f"chat not found: {chat_id}")
-        return StatusResponse(status="success", message=f"deleted chat {chat_id}")
-    except HTTPException:
-        raise
-    except Exception as e:
-        traceback.print_exc()
-        raise HTTPException(status_code=500, detail=f"failed to delete chat: {str(e)}")
+    return StatusResponse(status="success", message=f"deleted chat {chat_id}")
 
 @app.get("/chats/{chat_id}/messages")
-async def get_messages(chat_id: str):
+def get_messages(chat_id: str):
     """Load a chat's persisted conversation history"""
-    try:
+    with reporting("load messages"):
         return {"messages": chat_manager.get_messages(chat_id)}
-    except ValueError as e:
-        raise HTTPException(status_code=404, detail=str(e))
-    except Exception as e:
-        traceback.print_exc()
-        raise HTTPException(status_code=500, detail=f"failed to load messages: {str(e)}")
 
 @app.put("/chats/{chat_id}/messages")
-async def save_messages(chat_id: str, request: SaveMessagesRequest):
+def save_messages(chat_id: str, request: SaveMessagesRequest):
     """Persist a chat's full conversation history"""
-    try:
+    with reporting("save messages"):
         chat_manager.save_messages(chat_id, request.messages)
-        return StatusResponse(status="success", message="messages saved")
-    except ValueError as e:
-        raise HTTPException(status_code=404, detail=str(e))
-    except Exception as e:
-        traceback.print_exc()
-        raise HTTPException(status_code=500, detail=f"failed to save messages: {str(e)}")
+    return StatusResponse(status="success", message="messages saved")
 
 
 # --- Per-chat conversation context & configuration ---
@@ -573,12 +462,8 @@ def clear_context(chat_id: str):
 def compact_context(chat_id: str, request: Optional[CompactContextRequest] = None):
     """Replace a chat's context with a single summary of it, optionally focused on something"""
     resolve_chat_paths(chat_id)
-    try:
+    with reporting_llm("compact context"):
         result = context_manager.compact(chat_id, request.focus if request else "")
-    except Exception as e:
-        traceback.print_exc()
-        code, message_text = classify_llm_error(e)
-        raise HTTPException(status_code=500, detail={"message": f"failed to compact context: {message_text}", "code": code})
     return {**result, "entries": chat_manager.get_context(chat_id), "usage": context_manager.usage(chat_id)}
 
 @app.post("/chats/{chat_id}/context/keep")
@@ -588,24 +473,16 @@ def keep_context(chat_id: str, request: KeepContextRequest):
     topic = request.topic.strip()
     if not topic:
         raise HTTPException(status_code=400, detail="topic is required")
-    try:
+    with reporting_llm("narrow context"):
         result = context_manager.keep_only(chat_id, topic)
-    except Exception as e:
-        traceback.print_exc()
-        code, message_text = classify_llm_error(e)
-        raise HTTPException(status_code=500, detail={"message": f"failed to narrow context: {message_text}", "code": code})
     return {**result, "entries": chat_manager.get_context(chat_id), "usage": context_manager.usage(chat_id)}
 
 @app.post("/chats/{chat_id}/context/fold")
 def fold_context(chat_id: str):
     """Fold the exchanges that no longer fit the window into the summary"""
     resolve_chat_paths(chat_id)
-    try:
+    with reporting_llm("summarize older context"):
         result = context_manager.compact_overflow(chat_id)
-    except Exception as e:
-        traceback.print_exc()
-        code, message_text = classify_llm_error(e)
-        raise HTTPException(status_code=500, detail={"message": f"failed to summarize older context: {message_text}", "code": code})
     return {**result, "entries": chat_manager.get_context(chat_id), "usage": context_manager.usage(chat_id)}
 
 @app.post("/chats/{chat_id}/context/undo")
@@ -621,12 +498,8 @@ def forget_context(chat_id: str, request: KeepContextRequest):
     topic = request.topic.strip()
     if not topic:
         raise HTTPException(status_code=400, detail="topic is required")
-    try:
+    with reporting_llm("remove from context"):
         result = context_manager.forget(chat_id, topic)
-    except Exception as e:
-        traceback.print_exc()
-        code, message_text = classify_llm_error(e)
-        raise HTTPException(status_code=500, detail={"message": f"failed to remove from context: {message_text}", "code": code})
     return {**result, "entries": chat_manager.get_context(chat_id), "usage": context_manager.usage(chat_id)}
 
 # --- Settings: what every chat can be tuned by (see settings_schema.py) ---
@@ -672,11 +545,11 @@ def read_chat_config(chat_id: str):
 def write_chat_config(chat_id: str, values: Dict[str, Any] = Body(...)):
     """Change a chat's settings: send all of them or just the ones that change. A 422 lists each one that is wrong."""
     resolve_chat_paths(chat_id)
-    current = chat_manager.get_config(chat_id)
-    config = _checked(values, current)
-    if config["permission_mode"] != current["permission_mode"]:
+    before = chat_manager.get_config(chat_id)
+    config = chat_manager.update_config(chat_id, lambda current: _checked(values, current))
+    if config["permission_mode"] != before["permission_mode"]:
         approvals.forget_chat(chat_id)       # "allow for this chat" belongs to the mode it was given in
-    return chat_manager.save_config(chat_id, config)
+    return config
 
 @app.post("/chats/{chat_id}/config/reset")
 def reset_chat_config(chat_id: str, body: Dict[str, Any] = Body(default={})):
@@ -703,81 +576,34 @@ def export_chat_config(chat_id: str):
 # --- Per-chat document database ---
 
 @app.get("/chats/{chat_id}/database/status")
-async def database_status(chat_id: str):
+def database_status(chat_id: str):
     """Get the current database status for a chat"""
     chroma_db_path, files_path = resolve_chat_paths(chat_id)
     return get_database_status(chroma_db_path, files_path)
 
 @app.post("/chats/{chat_id}/database/reset")
-async def reset_database(chat_id: str):
+def reset_database(chat_id: str):
     """Wipe a chat's documents, keeping the chat itself"""
     chroma_db_path, files_path = resolve_chat_paths(chat_id)
-    try:
-        if os.path.exists(chroma_db_path):
-            shutil.rmtree(chroma_db_path)
-            clear_vectorstore_cache()
-        if os.path.exists(files_path):
-            shutil.rmtree(files_path)
+    refuse_while_processing(chat_id)
+    with reporting("reset database"):
+        for folder in (chroma_db_path, files_path):
+            if os.path.exists(folder):
+                shutil.rmtree(folder)
+        clear_vectorstore_cache()
         os.makedirs(files_path, exist_ok=True)
         index_state.clear(chroma_db_path)
-        return StatusResponse(status="success", message="database reset successfully")
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"failed to reset database: {str(e)}")
+    return StatusResponse(status="success", message="database reset successfully")
 
 # --- How the documents were indexed, and rebuilding them with other chunking (see index_state.py) ---
-
-def reindex_background(upload_id: str, chroma_db_path: str, files_path: str, settings: Dict[str, Any]):
-    """
-    Rebuild a chat's index from its stored Markdown files under its current chunking settings. The new index is built
-    beside the old one and swapped in only once it is complete, so a failure (or a closed laptop) leaves the old
-    index exactly as it was.
-    """
-    building, retired = chroma_db_path + ".new", chroma_db_path + ".old"
-    try:
-        print(f"\n=== REINDEX START (ID: {upload_id}) ===")
-        for leftover in (building, retired):
-            shutil.rmtree(leftover, ignore_errors=True)
-        total_files = upload_progress[upload_id]["total_files"]
-        upload_progress[upload_id].update({"status": pstatus.INDEXING, "progress": 5, "message": "rebuilding the index",
-                                           "current_file": None, "processed_files": total_files})
-
-        def progress(current_chunk, total_chunks, file_name):
-            upload_progress[upload_id].update({
-                "status": pstatus.INDEXING, "progress": 5 + (int((current_chunk / total_chunks) * 85) if total_chunks else 0),
-                "message": f"chunk {current_chunk}/{total_chunks}", "current_file": file_name})
-
-        index_documents(files_path, building, progress_callback=progress, **indexing_options(settings))
-        upload_progress[upload_id].update({"status": pstatus.CLEANUP, "progress": 95, "message": "switching to the new index"})
-        clear_vectorstore_cache()
-        if os.path.exists(chroma_db_path):
-            os.rename(chroma_db_path, retired)
-        os.rename(building, chroma_db_path)
-        clear_vectorstore_cache()
-        shutil.rmtree(retired, ignore_errors=True)
-        index_state.record(chroma_db_path, [f for f in os.listdir(files_path) if f.endswith(".md")], settings)
-        upload_progress[upload_id].update({"status": pstatus.COMPLETED, "progress": 100, "message": "the index was rebuilt",
-                                           "current_file": None})
-        pstatus.finish(upload_progress[upload_id])
-        print(f"=== REINDEX COMPLETE (ID: {upload_id}) ===\n")
-    except Exception as e:
-        print(f"ERROR rebuilding the index: {e}")
-        traceback.print_exc()
-        shutil.rmtree(building, ignore_errors=True)
-        if not os.path.exists(chroma_db_path) and os.path.exists(retired):
-            os.rename(retired, chroma_db_path)          # the swap itself failed half way: put the old one back
-            clear_vectorstore_cache()
-        upload_progress[upload_id].update({
-            "status": pstatus.ERROR,
-            "message": pstatus.failure_message(pstatus.INDEXING, e) + " (the old index is unchanged)",
-            "current_file": None})
-        pstatus.finish(upload_progress[upload_id])
 
 def index_report(chat_id: str) -> Dict[str, Any]:
     chroma_db_path, files_path = resolve_chat_paths(chat_id)
     documents = list_documents(chroma_db_path, files_path) if has_documents(chroma_db_path) else []
     report = index_state.status(chroma_db_path, files_path, chat_manager.get_config(chat_id), [d["name"] for d in documents])
     report["chunks"] = sum(d["chunk_count"] for d in documents)
-    report["rebuilding"] = chat_id in in_progress_upload_chat_ids()
+    report["job"] = document_jobs.running_job(chat_id)      # what to ask /documents/upload/status about
+    report["rebuilding"] = report["job"] is not None
     return report
 
 @app.get("/chats/{chat_id}/index")
@@ -789,8 +615,7 @@ def read_index(chat_id: str):
 def rebuild_index(chat_id: str, background_tasks: BackgroundTasks):
     """Re-chunk and re-embed every document under the chat's current chunking settings, in the background"""
     chroma_db_path, files_path = resolve_chat_paths(chat_id)
-    if chat_id in in_progress_upload_chat_ids():
-        raise HTTPException(status_code=409, detail="documents are being processed for this chat. try again when that finishes.")
+    refuse_while_processing(chat_id)
     documents = list_documents(chroma_db_path, files_path) if has_documents(chroma_db_path) else []
     if not documents:
         raise HTTPException(status_code=400, detail="there are no documents to rebuild")
@@ -799,10 +624,7 @@ def rebuild_index(chat_id: str, background_tasks: BackgroundTasks):
         raise HTTPException(status_code=409, detail="the stored text of " + ", ".join(lost) + " is gone, so it can't be re-chunked. "
                             "upload it again, or remove it.")
     settings = chat_manager.get_config(chat_id)
-    upload_id = str(uuid.uuid4())
-    pstatus.prune(upload_progress)
-    upload_progress[upload_id] = {"chat_id": chat_id, "status": pstatus.INDEXING, "progress": 0, "message": "queued",
-                                  "current_file": None, "total_files": len(documents), "processed_files": 0}
+    upload_id = document_jobs.new_job(chat_id, pstatus.INDEXING, len(documents), kind=document_jobs.REBUILD)
     background_tasks.add_task(reindex_background, upload_id, chroma_db_path, files_path, settings)
     return UploadResponse(upload_id=upload_id, status="processing", message=f"rebuilding the index for {len(documents)} document(s)")
 
@@ -840,129 +662,41 @@ def retrieval_preview(chat_id: str, request: RetrievalPreviewRequest):
         if request.compare:
             body["saved"] = preview_retrieval(chroma_db_path, files_path, query, saved)
     except Exception as e:
-        traceback.print_exc()
-        raise HTTPException(status_code=500, detail=f"the search failed: {describe_llm_error(e)}")
+        log.exception("a retrieval preview failed")
+        raise HTTPException(status_code=500, detail=f"the search failed: {classify_llm_error(e)[1]}")
     body["changed"] = [key for key in settings_schema.FIELDS_BY_KEY if draft.get(key) != saved.get(key)]
     return body
 
 
 @app.get("/chats/{chat_id}/documents")
-async def get_documents(chat_id: str):
+def get_documents(chat_id: str):
     """List indexed documents with chunk counts and upload dates"""
     chroma_db_path, files_path = resolve_chat_paths(chat_id)
-    try:
-        docs = list_documents(chroma_db_path, files_path)
-        return [DocumentInfo(**doc) for doc in docs]
-    except Exception as e:
-        traceback.print_exc()
-        raise HTTPException(status_code=500, detail=f"failed to list documents: {str(e)}")
+    with reporting("list documents"):
+        return [DocumentInfo(**doc) for doc in list_documents(chroma_db_path, files_path)]
 
 @app.get("/chats/{chat_id}/documents/{name}/content")
-async def get_document_content(chat_id: str, name: str):
+def get_document_content(chat_id: str, name: str):
     """Get the raw markdown content of a document, for citation highlighting"""
     if "/" in name or "\\" in name or ".." in name:
         raise HTTPException(status_code=400, detail="invalid document name")
     _, files_path = resolve_chat_paths(chat_id)
-    try:
-        path = os.path.join(files_path, f"{name}.md")
-        if not os.path.exists(path):
-            raise HTTPException(status_code=404, detail=f"document not found: {name}")
-        with open(path, "r", encoding="utf-8") as f:
-            content = f.read()
-        return {"name": name, "content": content}
-    except HTTPException:
-        raise
-    except Exception as e:
-        traceback.print_exc()
-        raise HTTPException(status_code=500, detail=f"failed to read document: {str(e)}")
+    path = os.path.join(files_path, f"{name}.md")
+    if not os.path.exists(path):
+        raise HTTPException(status_code=404, detail=f"document not found: {name}")
+    with reporting("read document"), open(path, "r", encoding="utf-8") as f:
+        return {"name": name, "content": f.read()}
 
 @app.delete("/chats/{chat_id}/documents/{name}")
-async def remove_document(chat_id: str, name: str):
+def remove_document(chat_id: str, name: str):
     """Delete a single document from the index"""
     chroma_db_path, files_path = resolve_chat_paths(chat_id)
-    try:
-        deleted = delete_document(name, chroma_db_path, files_path)
-        if not deleted:
+    refuse_while_processing(chat_id)
+    with reporting("delete document"):
+        if not delete_document(name, chroma_db_path, files_path):
             raise HTTPException(status_code=404, detail=f"document not found: {name}")
-        os.makedirs(files_path, exist_ok=True)
         index_state.forget(chroma_db_path, f"{name}.md")
-        return StatusResponse(status="success", message=f"deleted {name}")
-    except HTTPException:
-        raise
-    except Exception as e:
-        traceback.print_exc()
-        raise HTTPException(status_code=500, detail=f"failed to delete document: {str(e)}")
-
-@app.post("/chats/{chat_id}/documents/upload")
-async def upload_documents(chat_id: str, background_tasks: BackgroundTasks, files: List[UploadFile] = File(...)):
-    """Upload PDF documents to a chat and process in background"""
-    chroma_db_path, files_path = resolve_chat_paths(chat_id)
-    try:
-        print(f"\n=== DOCUMENT UPLOAD START ===")
-        print(f"Number of files received: {len(files)}")
-
-        upload_start = time.time()
-        os.makedirs(files_path, exist_ok=True)
-
-        # Generate upload ID
-        upload_id = str(uuid.uuid4())
-        print(f"Upload ID: {upload_id}")
-
-        # Initialize progress tracking
-        pstatus.prune(upload_progress)
-        upload_progress[upload_id] = {
-            "chat_id": chat_id,
-            "status": pstatus.UPLOADING,
-            "progress": 0,
-            "message": "receiving files",
-            "current_file": None,
-            "total_files": len(files),
-            "processed_files": 0
-        }
-
-        # Save uploaded files
-        uploaded_files = []
-        for i, file in enumerate(files):
-            print(f"Receiving file {i+1}/{len(files)}: {file.filename}")
-
-            try:
-                safe_name = uploads.sanitize_filename(file.filename)
-            except uploads.UploadError as e:
-                print(f"ERROR: Invalid file {file.filename}: {e.message}")
-                raise HTTPException(status_code=e.status, detail=e.message)
-
-            file_path = os.path.join(files_path, safe_name)
-            file_size = 0
-            with open(file_path, "wb") as f:
-                content = await file.read()
-                file_size = len(content)
-                f.write(content)
-            uploaded_files.append(file_path)
-
-            # Update progress
-            upload_progress[upload_id]["progress"] = int((i + 1) / len(files) * 10)
-            upload_progress[upload_id]["current_file"] = file.filename
-            print(f"  - Saved: {file.filename} ({file_size:,} bytes)")
-
-        upload_time = time.time() - upload_start
-        print(f"File upload completed in {upload_time:.3f}s")
-        print(f"Starting background processing for {len(uploaded_files)} files")
-
-        # Start background processing
-        background_tasks.add_task(process_documents_background, upload_id, uploaded_files, chroma_db_path, files_path)
-
-        return UploadResponse(
-            upload_id=upload_id,
-            status="processing",
-            message=f"received {len(uploaded_files)} files, processing in background"
-        )
-
-    except HTTPException:
-        raise
-    except Exception as e:
-        print(f"ERROR in upload_documents: {str(e)}")
-        traceback.print_exc()
-        raise HTTPException(status_code=500, detail=f"failed to upload documents: {str(e)}")
+    return StatusResponse(status="success", message=f"deleted {name}")
 
 # --- Chunked, resumable uploads ---
 #
@@ -1009,22 +743,16 @@ def list_upload_sessions(chat_id: str):
 def process_uploads(chat_id: str, request: ProcessUploadsRequest, background_tasks: BackgroundTasks):
     """Move fully uploaded files into the chat and process them in the background"""
     chroma_db_path, files_path = resolve_chat_paths(chat_id)
+    upload_id = document_jobs.new_job(chat_id, pstatus.CONVERTING, len(set(request.upload_ids)), progress=10,
+                                      message="queued for processing")
     try:
-        stored = uploads.finalize(chat_id, request.upload_ids, files_path)
-    except uploads.UploadError as e:
-        raise upload_http_error(e)
-
-    upload_id = str(uuid.uuid4())
-    pstatus.prune(upload_progress)
-    upload_progress[upload_id] = {
-        "chat_id": chat_id,
-        "status": pstatus.CONVERTING,
-        "progress": 10,
-        "message": "queued for processing",
-        "current_file": None,
-        "total_files": len(stored),
-        "processed_files": 0
-    }
+        stored = uploads.finalize(chat_id, request.upload_ids, document_jobs.staging_folder(chat_id, upload_id))
+    except BaseException as e:
+        upload_progress.pop(upload_id, None)        # nothing was started
+        if isinstance(e, uploads.UploadError):
+            raise upload_http_error(e)
+        raise
+    upload_progress[upload_id]["files"] = [name for _, name in stored]
     background_tasks.add_task(process_documents_background, upload_id, [path for path, _ in stored],
                               chroma_db_path, files_path)
     return UploadResponse(
@@ -1053,7 +781,8 @@ async def put_upload_chunk(chat_id: str, upload_id: str, request: Request, offse
     resolve_chat_paths(chat_id)
     try:
         data = await read_limited_body(request, uploads.MAX_CHUNK_BYTES)
-        return uploads.append_chunk(chat_id, upload_id, offset, data, request.headers.get("x-chunk-sha256"))
+        # Off the event loop: it waits for the disk
+        return await run_in_threadpool(uploads.append_chunk, chat_id, upload_id, offset, data, request.headers.get("x-chunk-sha256"))
     except uploads.UploadError as e:
         raise upload_http_error(e)
 
@@ -1069,57 +798,10 @@ def abort_upload_session(chat_id: str, upload_id: str):
     return {"status": "success"}
 
 
-@app.on_event("startup")
-def discard_stale_uploads():
-    """Uploads abandoned for a day are cleared out whenever the server starts"""
-    try:
-        removed = uploads.cleanup_stale()
-        if removed:
-            print(f"Removed {removed} stale upload session(s)")
-    except Exception as e:
-        print(f"WARNING: stale upload cleanup failed: {e}")
-
-
-@app.on_event("startup")
-def discard_unfinished_branches():
-    """A branch that was still being copied when the backend last stopped is incomplete: remove it"""
-    try:
-        removed = chat_manager.discard_unfinished_chats()
-        if removed:
-            print(f"Removed {removed} unfinished branch(es)")
-    except Exception as e:
-        print(f"WARNING: unfinished branch cleanup failed: {e}")
-
-
-@app.on_event("startup")
-def settle_interrupted_replies_at_startup():
-    """A reply still marked as streaming belongs to a run the last process never finished: settle it"""
-    try:
-        settled = settle_interrupted_replies()
-        if settled:
-            print(f"Settled {settled} reply(ies) that were interrupted")
-    except Exception as e:
-        print(f"WARNING: settling interrupted replies failed: {e}")
-
-
-@app.on_event("startup")
-def settle_interrupted_research():
-    """Research that was running when the backend last stopped can't still be running: record that"""
-    try:
-        settled = research.recover_interrupted()
-        if settled:
-            print(f"Marked {settled} interrupted research job(s)")
-    except Exception as e:
-        print(f"WARNING: research recovery failed: {e}")
-
-
-@app.get("/documents/upload/status/{upload_id}")
-async def get_upload_status(upload_id: str):
-    """Get the status of an upload/processing job"""
-    if upload_id not in upload_progress:
+def job_report(upload_id: str) -> UploadProgress:
+    progress_data = upload_progress.get(upload_id)
+    if progress_data is None:
         raise HTTPException(status_code=404, detail="upload not found")
-
-    progress_data = upload_progress[upload_id]
     return UploadProgress(
         upload_id=upload_id,
         status=progress_data["status"],
@@ -1127,155 +809,53 @@ async def get_upload_status(upload_id: str):
         message=progress_data["message"],
         current_file=progress_data.get("current_file"),
         total_files=progress_data["total_files"],
-        processed_files=progress_data["processed_files"]
+        processed_files=progress_data["processed_files"],
+        files=progress_data.get("files", []),
+        stopping=progress_data.get("stopping"),
+        stoppable=document_jobs.stoppable(progress_data),
     )
 
-@app.post("/chats/{chat_id}/qa/chat")
-async def qa_chat(chat_id: str, message: ChatMessage):
-    """Process Q&A chat message"""
-    chroma_db_path, files_path = resolve_chat_paths(chat_id)
+
+@app.get("/documents/upload/status/{upload_id}")
+async def get_upload_status(upload_id: str):
+    """Get the status of an upload/processing job"""
+    return job_report(upload_id)
+
+
+@app.get("/chats/{chat_id}/documents/processing")
+def list_processing(chat_id: str):
+    """The chat's uploads that are being processed or are paused, so a page that was reloaded can show them again"""
+    resolve_chat_paths(chat_id)
+    return {"jobs": [job_report(job_id) for job_id in document_jobs.uploads_in(chat_id)]}
+
+
+@app.post("/documents/upload/{upload_id}/{action}")
+def control_upload(upload_id: str, action: Literal["pause", "resume", "cancel"], background_tasks: BackgroundTasks):
+    """
+    Pause, resume or cancel the processing of an upload. A running job stops at its next checkpoint: until then its
+    status says what it was asked in `stopping`. 409 once it's too late.
+    """
     try:
-        print(f"\n=== QA CHAT REQUEST START ===")
-        print(f"Question: {redact(message.content)}")
-        history = context_manager.build_history(chat_id)
-        print(f"Context: {len(history)} entries sent to the model")
-
-        if not has_documents(chroma_db_path):
-            print(f"ERROR: no documents indexed at {chroma_db_path}")
-            raise HTTPException(status_code=400, detail="no database found. upload documents first.")
-
-        start_time = time.time()
-        print(f"Request start time: {start_time}")
-
-        # Build QA graph with retriever
-        print("Building QA graph and retriever...")
-        retriever_start = time.time()
-        config = chat_manager.get_config(chat_id)
-        retriever = ConfiguredRetriever(chroma_db_path, config)
-        app_graph = build_qa_graph(retriever, files_path, config)
-        retriever_time = time.time() - retriever_start
-        print(f"QA graph built in {retriever_time:.3f}s")
-
-        inputs = {
-            "question": message.content,
-            "conversation_history": history
-        }
-        print(f"Graph inputs prepared: {inputs}")
-
-        # Stream through the graph
-        print("Starting graph execution...")
-        graph_start = time.time()
-        full_response = ""
-
-        final_state = {}
-        step_count = 0
-        for output in app_graph.stream(inputs):
-            step_count += 1
-            print(f"Graph step {step_count}: {list(output.keys())}")
-            for key, value in output.items():
-                if key == "generate":
-                    final_state = value
-                    print(f"Final generation received (length: {len(value.get('generation', ''))} chars)")
-
-        graph_time = time.time() - graph_start
-        print(f"Graph execution completed in {graph_time:.3f}s ({step_count} steps)")
-
-        if final_state:
-            full_response = final_state.get("generation", "")
-            print(f"Response extracted (length: {len(full_response)} chars)")
-
-        if full_response:
-            # The graph appends a "Sources:" block to the answer; keep it out of the stored context
-            answer_text = full_response.split("\n\nSources:")[0].strip()
-            if answer_text:
-                context_manager.record_turn(chat_id, message.content, answer_text)
-
-        if not full_response:
-            full_response = "i couldn't generate a response. please try rephrasing your question."
-            print("WARNING: No response generated, using fallback message")
-
-        end_time = time.time()
-        response_time = end_time - start_time
-        print(f"Total request time: {response_time:.3f}s")
-        print(f"=== QA CHAT REQUEST END ===\n")
-
-        return ChatResponse(
-            content=full_response,
-            response_time=response_time
-        )
-
-    except HTTPException:
-        raise
-    except Exception as e:
-        print(f"ERROR in qa_chat: {str(e)}")
-        traceback.print_exc()
-        raise HTTPException(status_code=500, detail=f"chat processing failed: {describe_llm_error(e)}")
+        if action == "pause":
+            document_jobs.pause(upload_id)
+        elif action == "cancel":
+            document_jobs.cancel(upload_id)
+        else:
+            work = document_jobs.resume(upload_id)
+            if work:
+                background_tasks.add_task(process_documents_background, upload_id, *work)
+    except KeyError:
+        raise HTTPException(status_code=404, detail="upload not found")
+    except document_jobs.CannotStop as error:
+        raise HTTPException(status_code=409, detail=str(error))
+    return job_report(upload_id)
 
 def sse(event: dict) -> str:
     return f"data: {json.dumps(event)}\n\n"
 
 
-def classic_events(chat_id: str, question: str, history, chroma_db_path: str, files_path: str = ""):
-    """
-    The classic pipeline as a stream of event dicts: retrieve, relevance-gate
-    each chunk, then generate. Used when the agent is switched off or the
-    model can't call tools. With no documents indexed it just chats.
-    """
-    start_time = time.time()
-    config = chat_manager.get_config(chat_id)
-    docs = []
-    if has_documents(chroma_db_path):
-        docs = ConfiguredRetriever(chroma_db_path, config).invoke(question)
-        print(f"Retrieved {len(docs)} documents")
-
-    # Relevance gate - retrieval always returns its top-k nearest neighbors
-    # even when none of them are actually relevant (a "hello" greeting still
-    # matches *something* in a homework PDF). Each retrieved chunk is checked
-    # individually rather than all at once - see filter_relevant_documents -
-    # and only the chunks that pass reach the generator and the sources.
-    if docs:
-        from llm_prompts import chain_args, get_relevance_checker
-        from qa_workflow import filter_relevant_documents
-        docs = filter_relevant_documents(question, docs, get_relevance_checker(**chain_args(config)))
-        print(f"Relevance check: {len(docs)} chunk(s) kept")
-
-    # The matched chunks are what get cited; the model reads the larger section around each one
-    documents_text = context_text(docs, files_path, config, chroma_db_path) if files_path else "".join(doc.page_content for doc in docs)
-
-    from llm_prompts import chain_args, get_generator
-    response_content = ""
-    for chunk in get_generator(**chain_args(config)).stream({
-        "conversation_history": history,
-        "document": documents_text,
-        "question": question
-    }):
-        if chunk:
-            response_content += chunk
-            yield {"content": chunk, "type": "chunk"}
-
-    # Only a fully finished answer joins the context; a response the user
-    # cancels never gets here. A failure to save shouldn't cost the user the
-    # answer they just watched stream in.
-    if response_content.strip():
-        try:
-            context_manager.record_turn(chat_id, question, response_content)
-        except Exception as e:
-            print(f"WARNING: failed to record context: {e}")
-
-    # One entry per retrieved chunk (not deduplicated by file) so the frontend
-    # can cite and highlight every chunk that contributed to the answer
-    from qa_workflow import get_sources_metadata
-    sources = get_sources_metadata(docs)
-    if sources:
-        yield {"content": sources, "type": "sources"}
-
-    if context_manager.maybe_auto_compact(chat_id):
-        yield {"type": "notice", "message": "older messages were folded into the context summary."}
-    yield {"type": "complete", "response_time": time.time() - start_time}
-
-
 @app.post("/chats/{chat_id}/qa/chat/stream")
-async def qa_chat_stream(chat_id: str, message: ChatMessage):
+def qa_chat_stream(chat_id: str, message: ChatMessage):
     """Process a chat message, streaming the response as server-sent events"""
     chroma_db_path, files_path = resolve_chat_paths(chat_id)
     config = chat_manager.get_config(chat_id)
@@ -1283,7 +863,8 @@ async def qa_chat_stream(chat_id: str, message: ChatMessage):
     if not use_agent and not has_documents(chroma_db_path):
         raise HTTPException(status_code=400, detail="no database found. upload documents first.")
 
-    print(f"\n=== CHAT REQUEST ({'agent' if use_agent else 'classic'}): {redact(message.content)}")
+    # Logged for whoever runs the server; what looks like a key is masked
+    log.info("%s request in chat %s: %s", "agent" if use_agent else "classic", chat_id, redact(message.content))
     history = context_manager.build_history(chat_id)
 
     # A plain (sync) generator: Starlette iterates it in a worker thread, so
@@ -1319,8 +900,7 @@ async def qa_chat_stream(chat_id: str, message: ChatMessage):
                 for event in classic_events(chat_id, message.content, history, chroma_db_path, files_path):
                     yield out(event)
             except Exception as e:
-                print(f"ERROR in chat stream: {redact(str(e))}")
-                traceback.print_exc()
+                log.exception("a reply failed")
                 code, message_text = classify_llm_error(e)
                 recorder.fail(message_text, code)
                 yield sse({"type": "error", "message": message_text, "code": code})
@@ -1351,8 +931,10 @@ def start_research_job(chat_id: str, request: ResearchRequest):
     resolve_chat_paths(chat_id)
     try:
         return research.start_research(chat_id, request.topic, classify_llm_error)
+    except research.AlreadyRunning as e:
+        raise HTTPException(status_code=409, detail=str(e))
     except ValueError as e:
-        raise HTTPException(status_code=409 if "already running" in str(e) else 400, detail=str(e))
+        raise HTTPException(status_code=400, detail=str(e))
 
 
 @app.get("/chats/{chat_id}/research/{job_id}")
@@ -1393,7 +975,7 @@ def decide_permission(chat_id: str, request_id: str, decision: PermissionDecisio
 # itself, so Athena is one process instead of a Node dev server plus an API.
 
 FRONTEND_BUILD = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "frontend", "build")
-_API_PREFIXES = {"chats", "settings", "documents", "health", "docs", "openapi.json"}
+_API_PREFIXES = {"chats", "settings", "documents", "runtime", "health", "docs", "redoc", "openapi.json"}
 _NO_CACHE = {"Cache-Control": "no-cache"}
 _FOREVER = {"Cache-Control": "public, max-age=31536000, immutable"}   # build/static/* has the content hash in its name
 

@@ -1,61 +1,23 @@
+"""
+The classic pipeline: retrieve, keep the chunks that are relevant, answer from them.
+
+Used when a chat's agent is switched off, or its model can't call tools. The agent (agent.py) shares the citation
+format with it.
+"""
+
+import logging
 import os
-import re
 import time
-from typing import List, Tuple, TypedDict
+from typing import Iterator, List
 
-from langgraph.graph import END, START, StateGraph
-from llm_prompts import (
-    chain_args,
-    get_answer_grader,
-    get_generator,
-    get_hallucination_grader,
-    get_question_rewriter,
-    get_relevance_checker,
-    parse_relevance_verdict
-)
+import chat_manager
+import context_manager
+from document_processor import has_documents
+from llm_prompts import chain_args, get_generator, get_relevance_checker, parse_relevance_verdict
+from repetition import LOOP_NOTICE, LoopGuard
+from retrieval import ConfiguredRetriever, context_text
 
-
-class GraphState(TypedDict):
-    """State definition for the QA workflow graph."""
-    question: str
-    generation: str
-    documents: List[str]
-    conversation_history: List[Tuple[str, str]]
-    recursion_count: int
-    last_step_time: float
-
-
-def format_sources_for_display(documents) -> str:
-    """
-    Format document sources for display in the response.
-
-    Args:
-        documents: List of document objects with metadata
-
-    Returns:
-        Formatted string containing source information
-    """
-    if not documents:
-        print("  [format_sources] No documents provided")
-        return ""
-
-    print(f"  [format_sources] Processing {len(documents)} documents")
-    sources = {}
-    for i, doc in enumerate(documents):
-        print(f"  [format_sources] Doc {i+1} metadata: {doc.metadata}")
-        file_name = os.path.basename(doc.metadata.get('file_name', 'Unknown File'))[:-3]
-        print(f"  [format_sources] Extracted file_name: {file_name}")
-        if file_name not in sources:
-            sources[file_name] = {'file': file_name}
-
-    print(f"  [format_sources] Final sources dict: {sources}")
-    source_lines = ["\n\nSources:"]
-    for source in sources.values():
-        source_lines.append(f"{source['file']}")
-
-    result = "\n".join(source_lines)
-    print(f"  [format_sources] Final result: {repr(result)}")
-    return result
+log = logging.getLogger(__name__)
 
 
 def filter_relevant_documents(question: str, documents: List, relevance_checker) -> List:
@@ -97,7 +59,7 @@ def get_sources_metadata(documents) -> List[dict]:
     """
     Build structured per-chunk source metadata for citation highlighting.
 
-    Unlike format_sources_for_display, this keeps one entry per retrieved
+    There is one entry per retrieved
     chunk (not deduplicated by file) so the frontend can cite - and highlight
     the exact span of - every chunk that was actually used, even when
     multiple chunks come from different documents or the same one.
@@ -132,227 +94,51 @@ def get_sources_metadata(documents) -> List[dict]:
     return sources
 
 
-def build_graph(retriever, files_path=None, config=None):
-    """
-    Build and compile the QA workflow graph.
+def classic_events(chat_id: str, question: str, history, chroma_db_path: str, files_path: str) -> Iterator[dict]:
+    """Answer one message, as a stream of event dicts. With no documents indexed it just chats."""
+    start_time = time.time()
+    config = chat_manager.get_config(chat_id)
 
-    Args:
-        retriever: Document retriever instance
-        config: the chat's settings, for the model's parameters
-        files_path: the chat's folder of Markdown documents. When given, the model reads the section
-            around each matched chunk instead of the chunk alone (small-to-big, see document_processor)
+    # Retrieval returns its nearest neighbours even when none of them is relevant (a "hello" still matches
+    # *something* in a homework PDF), so each chunk is checked before it can reach the answer or the sources.
+    docs = []
+    if has_documents(chroma_db_path):
+        found = ConfiguredRetriever(chroma_db_path, config).invoke(question)
+        docs = filter_relevant_documents(question, found, get_relevance_checker(**chain_args(config))) if found else []
+        log.info("%d of %d retrieved chunk(s) judged relevant", len(docs), len(found))
 
-    Returns:
-        Compiled workflow graph
-    """
-    # Built once per graph (build_graph is called fresh for every request),
-    # so each request picks up whichever provider is currently configured
-    # instead of freezing whatever was active at process startup.
-    chain = chain_args(config)
-    generator = get_generator(**chain)
-    hallucination_grader = get_hallucination_grader(**chain)
-    answer_grader = get_answer_grader(**chain)
-    question_rewriter = get_question_rewriter(**chain)
-    relevance_checker = get_relevance_checker(**chain)
-
-    def retrieve(state):
-        """Retrieve relevant documents for the question."""
-        step_start = time.time()
-        print("\n--- Executing RETRIEVE Node ---")
-
-        if "last_step_time" in state:
-            duration = step_start - state["last_step_time"]
-            print(f"Time since last step: {duration:.3f}s")
-
-        docs = retriever.get_relevant_documents(state["question"])
-
-        total_time = time.time() - step_start
-        print(f"RETRIEVE completed in {total_time:.3f}s total\n")
-
-        return {
-            **state,
-            "documents": docs,
-            "last_step_time": time.time()
-        }
-
-    def generate(state):
-        """Generate response based on retrieved documents."""
-        step_start = time.time()
-
-        if "last_step_time" in state:
-            duration = step_start - state["last_step_time"]
-            print(f"Time since last step: {duration:.3f}s")
-
-        documents = filter_relevant_documents(state["question"], state["documents"], relevance_checker)
-        print(f"Relevance check: {len(documents)}/{len(state['documents'])} chunks kept")
-
-        if files_path:
-            from retrieval import context_text
-            documents_text = context_text(documents, files_path, config, getattr(retriever, "chroma_db_path", None))
-        else:
-            documents_text = "".join(doc.page_content for doc in documents)
-
-        llm_start = time.time()
-
-        # Handle streaming vs non-streaming
-        try:
-            # Try streaming first
-            chunks = []
-            for chunk in generator.stream({
-                "conversation_history": state["conversation_history"],
-                "document": documents_text,
-                "question": state["question"]
-            }):
-                chunks.append(chunk)
-            llm_response = "".join(chunks)
-        except:
-            # Fallback to regular invoke
-            llm_response = generator.invoke({
-                "conversation_history": state["conversation_history"],
-                "document": documents_text,
-                "question": state["question"]
-            })
-
-        llm_time = time.time() - llm_start
-
-        generation_text = llm_response if llm_response else "I could not generate a response."
-
-        source_info = format_sources_for_display(documents)
-        generation_with_sources = generation_text + "\n\n" + source_info
-
-        total_time = time.time() - step_start
-        print(f"LLM generation took {llm_time:.3f}s")
-        print(f"GENERATE completed in {total_time:.3f}s total\n")
-
-        return {
-            **state,
-            "documents": documents,
-            "generation": generation_with_sources,
-            "last_step_time": time.time()
-        }
-
-    def transform_query(state):
-        """Transform and improve the query for better retrieval."""
-        step_start = time.time()
-
-        if "last_step_time" in state:
-            duration = step_start - state["last_step_time"]
-            print(f"Time since last step: {duration:.3f}s")
-
-        rewrite_start = time.time()
-        better_q = question_rewriter.invoke({"question": state["question"]})
-        rewrite_time = time.time() - rewrite_start
-
-        total_time = time.time() - step_start
-        print(f"Query rewrite took {rewrite_time:.3f}s")
-        print(f"Original: '{state['question']}'")
-        print(f"Rewritten: '{better_q}'")
-        print(f"TRANSFORM_QUERY completed in {total_time:.3f}s total\n")
-
-        return {
-            **state,
-            "question": better_q,
-            "recursion_count": state["recursion_count"] + 1,
-            "last_step_time": time.time()
-        }
-
-    def grade_generation(state):
-        """Evaluate the quality of the generated response."""
-        step_start = time.time()
-
-        if "last_step_time" in state:
-            duration = step_start - state["last_step_time"]
-            print(f"Time since last step: {duration:.3f}s")
-
-        print(f"Current recursion count: {state['recursion_count']}")
-
-        if state["recursion_count"] >= 2:
-            total_time = time.time() - step_start
-            print(f"Recursion limit reached ({state['recursion_count']}), forcing end")
-            print(f"GRADE_GENERATION completed in {total_time:.3f}s total\n")
-            return "useful"
-
-        documents_content_list = " ".join([doc.page_content for doc in state["documents"]]) if len(state["documents"]) > 0 else ""
-
-        generation_to_check = state["generation"].split("\n\n**Source")[0]
-
-        hallucination_start = time.time()
-        h_score_response = hallucination_grader.invoke({
-            "documents": documents_content_list,
-            "generation": generation_to_check,
-            "conversation_history": state["conversation_history"]
-        })
-
-        # Extract "yes" or "no" from the response
-        h_score = "yes" if "yes" in h_score_response.lower() else "no"
-        hallucination_time = time.time() - hallucination_start
-        print(f"Hallucination check: {h_score} (took {hallucination_time:.3f}s)")
-
-        if h_score == "no":
-            total_time = time.time() - step_start
-            print(f"Failed hallucination check")
-            print(f"GRADE_GENERATION completed in {total_time:.3f}s total\n")
-            return "not useful"
-
-        answer_start = time.time()
-        a_score_response = answer_grader.invoke({
-            "question": state["question"],
-            "generation": generation_to_check,
-            "conversation_history": state["conversation_history"]
-        })
-
-        # Extract "yes" or "no" from the response
-        a_score = "yes" if "yes" in a_score_response.lower() else "no"
-        answer_time = time.time() - answer_start
-        print(f"Answer quality check: {a_score} (took {answer_time:.3f}s)")
-
-        decision = "useful" if a_score == "yes" else "not useful"
-        total_time = time.time() - step_start
-        print(f"Final decision: {decision}")
-        print(f"GRADE_GENERATION completed in {total_time:.3f}s total\n")
-
-        return decision
-
-    def entry_point(state):
-        """Initialize the workflow state."""
-        step_start = time.time()
-        print("--- QA Graph Entry Point ---")
-
-        history = state.get("conversation_history")
-        if not isinstance(history, list):
-            history = []
-
-        total_time = time.time() - step_start
-        print(f"ENTRY_POINT completed in {total_time:.3f}s total\n")
-
-        return {
-            "question": state["question"],
-            "documents": [],
-            "conversation_history": history,
-            "recursion_count": 0,
-            "last_step_time": time.time()
-        }
-
-    # Graph construction and workflow definition
-    wf = StateGraph(GraphState)
-    wf.add_node("retrieve", retrieve)
-    wf.add_node("generate", generate)
-    wf.add_node("transform_query", transform_query)
-    wf.add_node("unsure", lambda state: state)
-    wf.add_node("entry_point", entry_point)
-
-    # Workflow path definition
-    wf.add_edge(START, "entry_point")
-    wf.add_edge("entry_point", "retrieve")
-    wf.add_edge("retrieve", "generate")
-    wf.add_edge("transform_query", "retrieve")
-
-    # Conditional routing
-    wf.add_conditional_edges("generate", grade_generation, {
-        "useful": END,
-        "not useful": "transform_query"
+    # The matched chunks are what get cited; the model reads the larger section around each one
+    answer = ""
+    guard = LoopGuard()
+    stream = get_generator(**chain_args(config)).stream({
+        "conversation_history": history,
+        "document": context_text(docs, files_path, config, chroma_db_path),
+        "question": question,
     })
+    for chunk in stream:
+        if chunk:
+            answer += chunk
+            yield {"type": "chunk", "content": chunk}
+            unstuck = guard.feed(chunk)
+            if unstuck is not None:
+                stream.close()
+                answer = unstuck
+                yield {"type": "reset"}
+                yield {"type": "chunk", "content": answer}
+                yield {"type": "notice", "message": LOOP_NOTICE}
+                break
 
-    wf.add_edge("unsure", END)
+    # Only a finished answer joins the context: a reply the user cancels never gets here. A failure to save it
+    # shouldn't cost them the answer they just watched stream in.
+    if answer.strip():
+        try:
+            context_manager.record_turn(chat_id, question, answer)
+        except Exception as error:
+            log.warning("couldn't record the exchange in the chat's context: %s", error)
 
-    return wf.compile()
+    sources = get_sources_metadata(docs)
+    if sources:
+        yield {"type": "sources", "content": sources}
+    if context_manager.maybe_auto_compact(chat_id):
+        yield {"type": "notice", "message": "older messages were folded into the context summary."}
+    yield {"type": "complete", "response_time": time.time() - start_time}

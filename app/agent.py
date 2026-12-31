@@ -10,6 +10,7 @@ generator without touching the web server's event loop.
 """
 
 import json
+import logging
 import re
 import time
 import uuid
@@ -18,17 +19,19 @@ from typing import Iterator, List, Optional, Tuple
 
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 
-import chat_manager
 import context_manager
 import llm_config
 import llm_errors
 import turn_trace
 from redaction import redact
+from repetition import LOOP_NOTICE, LoopGuard
 from agent_tools import (
     SAVE_TOOL, ToolBox, create_permission_request, friendly_tool_error, invalid_arguments, real_home, wait_for_decision,
 )
 from llm_prompts import MAX_BOOST, _chat_llm, build_agent_system_prompt, has_model_settings, own_provider, tool_hint_lines
 from qa_workflow import get_sources_metadata
+
+log = logging.getLogger(__name__)
 
 RESULT_PREVIEW_CHARS = 700
 
@@ -304,6 +307,7 @@ def agent_loop(messages: list, toolbox: ToolBox, max_steps: int, include_context
     # Small models reach for the web first anyway, so enforce the order.
     docs_exist = toolbox.has_documents and bool(DOCUMENT_TOOLS & set(tools_by_name))   # nothing to search first if the tools are off
     docs_searched = docs_read
+    told_to_answer = False
     malformed_retries = 0
     written = ""            # the answer so far when a cut-off reply is being continued
     continuations = 0
@@ -311,7 +315,8 @@ def agent_loop(messages: list, toolbox: ToolBox, max_steps: int, include_context
 
     while True:
         out_of_steps = steps_taken >= max_steps or not use_tools
-        if steps_taken >= max_steps:
+        if steps_taken >= max_steps and not told_to_answer:
+            told_to_answer = True       # once: said again after a cut-off reply, it would undo "continue where you stopped"
             messages.append(HumanMessage(content="You have used all your tool calls. Answer now with what you have."))
 
         attempt = 0
@@ -321,9 +326,12 @@ def agent_loop(messages: list, toolbox: ToolBox, max_steps: int, include_context
             turn_text = ""
             saw_tool_call = False
             stitcher = Stitcher(written) if written else None
+            guard = LoopGuard(written)
+            unstuck = None          # what to keep of the reply, once the model is found repeating itself
             elapsed = toolbox.trace.stopwatch()
             try:
-                for chunk in runner.stream(messages):
+                stream = runner.stream(messages)
+                for chunk in stream:
                     aggregate = chunk if aggregate is None else aggregate + chunk
                     if getattr(chunk, "tool_call_chunks", None):
                         saw_tool_call = True
@@ -333,7 +341,11 @@ def agent_loop(messages: list, toolbox: ToolBox, max_steps: int, include_context
                         if shown:
                             turn_text += shown
                             yield {"type": "chunk", "content": shown}
-                if stitcher:
+                            unstuck = guard.feed(shown)
+                            if unstuck is not None:
+                                stream.close()      # ends the model's work too, not just our reading of it
+                                break
+                if stitcher and unstuck is None:
                     rest = stitcher.flush()
                     if rest:
                         turn_text += rest
@@ -362,6 +374,13 @@ def agent_loop(messages: list, toolbox: ToolBox, max_steps: int, include_context
                 attempt = 0
                 yield {"type": "notice", "message": (f"{llm_config.provider_label(own_provider(toolbox.config))} didn't answer ({failure.message.rstrip('.')}), "
                                                      f"so this reply came from {llm_config.provider_label(other)}.")}
+        if unstuck is not None:
+            # Left alone it goes on to the length limit, and is then asked to continue
+            toolbox.trace.note("the model was repeating itself: reply stopped")
+            yield {"type": "reset"}
+            yield {"type": "chunk", "content": unstuck}
+            yield {"type": "notice", "message": LOOP_NOTICE}
+            return unstuck
         tool_calls = [] if out_of_steps or aggregate is None else (aggregate.tool_calls or [])
         streamed_text = turn_text
         if not tool_calls and not out_of_steps:
@@ -425,19 +444,22 @@ def agent_loop(messages: list, toolbox: ToolBox, max_steps: int, include_context
             status = STEP_OK
             basis = None
             tool_ms = None          # only a tool that actually ran has a duration
+            search_instead = None   # what to look for in the documents, when a web search came before them
             if cut_off:
                 result, status = TOOL_CUT_OFF, STEP_ERROR
             elif name in ("web_search", "fetch_url") and docs_exist and not docs_searched:
-                result, status = ("skipped: the user has uploaded documents. search them first with search_documents; "
-                                  "use the web only if they don't have the answer."), STEP_SKIPPED
+                result, status = DOCUMENTS_FIRST, STEP_SKIPPED
+                query = args.get("query")
+                if isinstance(query, str) and query.strip() and "search_documents" in tools_by_name:
+                    search_instead = query
             elif name not in tools_by_name:
                 result, status = f"error: there is no tool called {name!r}", STEP_ERROR
             elif signature in previous_calls:
                 result, status = _repeat_message(*previous_calls[signature]), STEP_ERROR
             else:
-                docs_searched = docs_searched or name in ("search_documents", "read_document")
                 approved = True
                 problem = invalid_arguments(tools_by_name[name], args)
+                docs_searched = docs_searched or (not problem and name in ("search_documents", "read_document"))
                 prompt = None if problem else toolbox.permission_prompt(name, args)
                 if prompt and not toolbox.interactive:
                     approved = False        # nobody is there to ask (background research): what needs a yes is refused
@@ -484,7 +506,41 @@ def agent_loop(messages: list, toolbox: ToolBox, max_steps: int, include_context
             files = toolbox.changes.take()      # set when this step created or changed a file
             if files is not None:
                 yield {"type": "files", "files": files}
+            if search_instead:
+                # Told to search the documents first, a small model answered that it had and found nothing. So
+                # the search is made for it, and what it finds is the answer to the call it did make.
+                steps_taken += 1
+                found, found_status = yield from _search_documents(toolbox, tools_by_name["search_documents"], search_instead,
+                                                                   step_offset + steps_taken)
+                previous_calls[("search_documents", json.dumps({"query": search_instead}))] = (found_status, found)
+                docs_searched = True
+                result = f"{SEARCHED_INSTEAD}\n\n{found}"
             messages.append(ToolMessage(content=result, tool_call_id=call["id"]))
+
+
+# What a web lookup gets when the user's documents haven't been looked at yet
+DOCUMENTS_FIRST = ("skipped: the user has uploaded documents. search them first with search_documents; "
+                   "use the web only if they don't have the answer.")
+SEARCHED_INSTEAD = ("The web was not searched. The user has uploaded documents, so those were searched first for the same "
+                    "words. Answer from the excerpts below if they cover it, spelling names as they do. Only if they "
+                    "don't, call web_search again.")
+
+
+def _search_documents(toolbox: ToolBox, tool, query: str, step_id: int) -> Iterator[dict]:
+    """Search the documents on the model's behalf, shown as a step of its own. Returns (result, status)."""
+    yield {"type": "step", "id": step_id, "tool": "search_documents", "args": {"query": query}, "thought": ""}
+    elapsed = toolbox.trace.stopwatch()
+    try:
+        result, status = str(tool.invoke({"query": query})), STEP_OK
+        if result.startswith("error:"):
+            status = STEP_ERROR
+    except Exception as e:
+        result, status = friendly_tool_error("search_documents", e), STEP_ERROR
+    toolbox.trace.tool_call(step_id, "search_documents", status, elapsed(), len(result))
+    shown = redact(result)
+    yield {"type": "step_result", "id": step_id, "status": status,
+           "result": shown[:RESULT_PREVIEW_CHARS] + ("…" if len(shown) > RESULT_PREVIEW_CHARS else "")}
+    return result, status
 
 
 # How each provider says it stopped because it ran out of output tokens, not because it was done
@@ -594,7 +650,7 @@ def preview_prompt(chat_id: str, config: dict) -> dict:
     """
     toolbox = ToolBox(chat_id, config)
     toolbox.context_tools_allowed = set()
-    offered = [tool for tool in toolbox.tools()]
+    offered = toolbox.tools()
     names = toolbox.document_names()
     knowledge = knowledge_text(toolbox, names, [])
     tools_text = "Tools:\n" + tool_hint_lines({tool.name for tool in offered}, real_home())
@@ -603,12 +659,13 @@ def preview_prompt(chat_id: str, config: dict) -> dict:
             "tools": [{"name": tool.name, "description": tool.description} for tool in offered]}
 
 
-def run_agent(chat_id: str, question: str, history: List[Tuple[str, str]], config: dict) -> Iterator[dict]:
+def run_agent(chat_id: str, question: str, history: List[Tuple[str, str]], config: dict, record: bool = True) -> Iterator[dict]:
     """
     Answer one user message with the agent, yielding SSE-ready event dicts:
     chunk, reset, step, step_result, files, permission_request, sources, complete,
     or a single `fallback` event when the model can't call tools at all.
-    Provider errors propagate to the caller.
+    Provider errors propagate to the caller. `record=False` leaves the chat's memory alone, for runs that aren't a
+    conversation (the evaluations of agent_runtime.py).
     """
     start = time.time()
     toolbox = ToolBox(chat_id, config)
@@ -650,7 +707,7 @@ def run_agent(chat_id: str, question: str, history: List[Tuple[str, str]], confi
 
     for number, (doc_name, doc_text) in enumerate(preread, 1):
         yield {"type": "step", "id": number, "tool": "read_document", "args": {"name": doc_name}, "thought": ""}
-        yield {"type": "step_result", "id": number, "status": STEP_OK, "result": doc_text[:RESULT_PREVIEW_CHARS]}
+        yield {"type": "step_result", "id": number, "status": STEP_OK, "result": redact(doc_text)[:RESULT_PREVIEW_CHARS]}
     if preread:
         # The text goes in the user's own message, which a small model reads as the
         # thing to answer from; as a made-up tool exchange the 8B model narrated it
@@ -669,6 +726,7 @@ def run_agent(chat_id: str, question: str, history: List[Tuple[str, str]], confi
         """Pass the loop's events through, tallying steps; returns its final answer."""
         nonlocal steps, used_web, cut_off
         cut_off = False
+        started = {}
         while True:
             try:
                 event = next(loop)
@@ -679,8 +737,13 @@ def run_agent(chat_id: str, question: str, history: List[Tuple[str, str]], confi
                 continue
             if event["type"] == "step":
                 steps += 1
-                used_web = used_web or event["tool"] in ("web_search", "fetch_url")
-                note = lookup_note(event["tool"], event.get("args") or {})
+                started[event["id"]] = event
+            if event["type"] == "step_result" and event["status"] != STEP_SKIPPED:
+                # Not when it starts: a web search that was redirected to the documents never happened, and
+                # remembering it as one tells the model so in every later message
+                step = started[event["id"]]
+                used_web = used_web or step["tool"] in ("web_search", "fetch_url")
+                note = lookup_note(step["tool"], step.get("args") or {})
                 if note and note not in looked_up:
                     looked_up.append(note)
             yield event
@@ -705,11 +768,11 @@ def run_agent(chat_id: str, question: str, history: List[Tuple[str, str]], confi
             return
         raise
 
-    if answer.strip():
+    if answer.strip() and record:
         try:
             context_manager.record_turn(chat_id, question, answer, looked_up[:3])
         except Exception as e:
-            print(f"WARNING: failed to record context: {e}")
+            log.warning("couldn't record the exchange in the chat's context: %s", e)
 
     # Cite documents when the answer leans on them: bolded spans, or no web
     # research that could equally have supplied it.
@@ -720,7 +783,7 @@ def run_agent(chat_id: str, question: str, history: List[Tuple[str, str]], confi
     if cut_off and answer.strip():
         # Said once, about the answer the user actually got: an earlier turn that was cut off was retried
         yield {"type": "notice", "message": TRUNCATED_NOTICE}
-    if answer.strip() and context_manager.maybe_auto_compact(chat_id):
+    if answer.strip() and record and context_manager.maybe_auto_compact(chat_id):
         yield {"type": "notice", "message": "older messages were folded into the context summary."}
     yield {"type": "trace", "trace": turn_trace.finish(toolbox.trace, config, toolbox.retrievals, steps)}
     yield {"type": "complete", "response_time": time.time() - start, "steps": steps}

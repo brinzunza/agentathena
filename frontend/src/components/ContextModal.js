@@ -1,12 +1,8 @@
 import React, { useEffect, useState } from 'react';
 import axios from 'axios';
-import { API_BASE } from '../App';
+import { API_BASE, reasonOf } from '../api';
+import { loadSchema } from '../settingsApi';
 import { CloseIcon, TrashIcon } from './Icons';
-
-const MIN_ENTRIES = 1;
-const MAX_ENTRIES = 20;
-const MIN_TOKENS = 500;
-const MAX_TOKENS = 32000;
 
 const formatTokens = (n) => (n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n));
 
@@ -14,20 +10,29 @@ function clip(text, limit) {
   return text.length <= limit ? text : `${text.slice(0, limit).trimEnd()}…`;
 }
 
-function ContextModal({ chatId, onClose, onChanged }) {
+function ContextModal({ chatId, onClose, onChanged, onConfigChanged }) {
   const [entries, setEntries] = useState([]);
   const [config, setConfig] = useState(null);
   const [maxDraft, setMaxDraft] = useState('');
   const [tokensDraft, setTokensDraft] = useState('');
+  const [limits, setLimits] = useState({});            // { max_context_tokens: { min, max }, … }, from the settings schema
   const [usage, setUsage] = useState(null);
   const [folding, setFolding] = useState(false);
   const [loading, setLoading] = useState(true);
+  const [loadFailed, setLoadFailed] = useState(false);
   const [error, setError] = useState(null);
   const [confirmingClear, setConfirmingClear] = useState(false);
 
   useEffect(() => {
+    loadSchema()
+      .then((schema) => setLimits(Object.fromEntries(schema.fields.map((field) => [field.key, field]))))
+      .catch(() => {});       // the server checks the values too
+  }, []);
+
+  useEffect(() => {
     (async () => {
       setLoading(true);
+      setLoadFailed(false);
       setError(null);
       try {
         const response = await axios.get(`${API_BASE}/chats/${chatId}/context`);
@@ -37,7 +42,7 @@ function ContextModal({ chatId, onClose, onChanged }) {
         setTokensDraft(String(response.data.config.max_context_tokens));
         setUsage(response.data.usage);
       } catch (err) {
-        setError('failed to load context');
+        setLoadFailed(true);
       }
       setLoading(false);
     })();
@@ -62,28 +67,34 @@ function ContextModal({ chatId, onClose, onChanged }) {
 
   const updateConfig = async (patch) => {
     const previous = config;
-    const next = { ...config, ...patch };
-    setConfig(next);
+    setConfig({ ...config, ...patch });
     setError(null);
     try {
-      await axios.put(`${API_BASE}/chats/${chatId}/config`, next);
+      // Only what changed is sent: the rest may have been changed elsewhere since this was opened
+      const { data } = await axios.put(`${API_BASE}/chats/${chatId}/config`, patch);
+      setConfig(data);
+      onConfigChanged?.(data);
       refreshUsage();
     } catch (err) {
       setConfig(previous);
       setMaxDraft(String(previous.max_context_entries));
       setTokensDraft(String(previous.max_context_tokens));
-      setError('failed to save settings');
+      setError(reasonOf(err, 'failed to save settings'));
     }
   };
 
-  const commitTokensDraft = () => {
-    const value = parseInt(tokensDraft, 10);
-    if (Number.isNaN(value) || value < MIN_TOKENS || value > MAX_TOKENS) {
-      setTokensDraft(String(config.max_context_tokens));
+  // Saves a number once its box is left; one that isn't allowed goes back to what it was
+  const commitNumber = (key, draft, setDraft) => {
+    const value = parseInt(draft, 10);
+    const { min = 1, max = Infinity } = limits[key] || {};
+    if (Number.isNaN(value) || value < min || value > max) {
+      setDraft(String(config[key]));
       return;
     }
-    if (value !== config.max_context_tokens) updateConfig({ max_context_tokens: value });
+    if (value !== config[key]) updateConfig({ [key]: value });
   };
+  const commitTokensDraft = () => commitNumber('max_context_tokens', tokensDraft, setTokensDraft);
+  const commitMaxDraft = () => commitNumber('max_context_entries', maxDraft, setMaxDraft);
 
   const foldOlder = async () => {
     setFolding(true);
@@ -94,19 +105,9 @@ function ContextModal({ chatId, onClose, onChanged }) {
       setUsage(response.data.usage);
       onChanged?.();
     } catch (err) {
-      const detail = err.response?.data?.detail;
-      setError(detail?.message || 'failed to summarize the older exchanges');
+      setError(reasonOf(err, 'failed to summarize the older exchanges'));
     }
     setFolding(false);
-  };
-
-  const commitMaxDraft = () => {
-    const value = parseInt(maxDraft, 10);
-    if (Number.isNaN(value) || value < MIN_ENTRIES || value > MAX_ENTRIES) {
-      setMaxDraft(String(config.max_context_entries));
-      return;
-    }
-    if (value !== config.max_context_entries) updateConfig({ max_context_entries: value });
   };
 
   const handleDelete = async (id) => {
@@ -166,8 +167,8 @@ function ContextModal({ chatId, onClose, onChanged }) {
                 <input
                   type="number"
                   className="context-number context-number-wide"
-                  min={MIN_TOKENS}
-                  max={MAX_TOKENS}
+                  min={limits.max_context_tokens?.min}
+                  max={limits.max_context_tokens?.max}
                   step={500}
                   value={tokensDraft}
                   disabled={!config.context_enabled}
@@ -181,8 +182,8 @@ function ContextModal({ chatId, onClose, onChanged }) {
                 <input
                   type="number"
                   className="context-number"
-                  min={MIN_ENTRIES}
-                  max={MAX_ENTRIES}
+                  min={limits.max_context_entries?.min}
+                  max={limits.max_context_entries?.max}
                   value={maxDraft}
                   disabled={!config.context_enabled}
                   onChange={(e) => setMaxDraft(e.target.value)}
@@ -230,7 +231,9 @@ function ContextModal({ chatId, onClose, onChanged }) {
 
           {error && <div className="modal-empty modal-error">{error}</div>}
 
-          {!loading && entries.length === 0 && (
+          {loadFailed && <div className="modal-empty modal-error">failed to load context</div>}
+
+          {!loading && !loadFailed && entries.length === 0 && (
             <div className="modal-empty">no context yet. it builds up as you chat.</div>
           )}
 

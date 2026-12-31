@@ -22,6 +22,7 @@ from typing import List, Optional
 
 import chat_manager
 import context_manager
+from turns import settle_reply
 
 MODES = ("pick", "summary", "replace")
 
@@ -35,6 +36,11 @@ def _auto_name(parent_name: str, parent_id: str) -> str:
         if chat.get("parent_id") == parent_id and chat["name"].startswith(prefix)
     )
     return f"{prefix}{taken + 1}"[: chat_manager.MAX_CHAT_NAME_CHARS]
+
+
+def _snapshot(messages: List[dict]) -> List[dict]:
+    """A copy of some messages for another chat. A reply still being written is only written where it started."""
+    return [settle_reply(copy.deepcopy(m)) if m.get("streaming") else copy.deepcopy(m) for m in messages]
 
 
 def _copy_research(src_id: str, dst_id: str, messages: List[dict]) -> None:
@@ -85,7 +91,7 @@ def create_branch(parent_id: str, name: Optional[str] = None, at_index: Optional
     branch_id = meta["id"]
     try:
         kept, removed = messages[:keep], messages[keep:]
-        chat_manager.update_messages(branch_id, lambda _: copy.deepcopy(kept))
+        chat_manager.update_messages(branch_id, lambda _: _snapshot(kept))
 
         context = chat_manager.get_context(parent_id)
         if removed:
@@ -153,7 +159,7 @@ def merge_into_parent(branch_id: str, mode: str, message_indexes: Optional[List[
         raise ValueError("The chat this branch came from no longer exists")
 
     name = branch["name"]
-    branch_messages = chat_manager.get_messages(branch_id)
+    branch_messages = _snapshot(chat_manager.get_messages(branch_id))
 
     new_messages: List[dict]
     new_turns: List[dict] = []

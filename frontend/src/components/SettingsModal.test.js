@@ -4,7 +4,7 @@ import axios from 'axios';
 import SettingsModal from './SettingsModal';
 
 jest.mock('axios', () => ({ __esModule: true, default: { get: jest.fn(), put: jest.fn(), post: jest.fn(), delete: jest.fn() } }));
-jest.mock('../App', () => ({ API_BASE: 'http://api' }));
+jest.mock('../api', () => ({ ...jest.requireActual('../api'), API_BASE: 'http://api' }));
 
 const schema = {
   groups: [
@@ -93,7 +93,27 @@ describe('the settings screen', () => {
     fireEvent.change(box, { target: { value: '9' } });
     fireEvent.blur(box);
     expect(await screen.findByText('must be at most 30')).toBeTruthy();
-    expect(screen.getByDisplayValue('4')).toBeTruthy();
+    expect(await screen.findByDisplayValue('4')).toBeTruthy();
+  });
+
+  test('two quick changes are sent in order, and one that is refused does not undo the other', async () => {
+    const waiting = [];
+    backend({ put: (url, body) => new Promise((resolve, reject) => { waiting.push({ body, resolve, reject }); }) });
+    await open();
+    fireEvent.click(screen.getByRole('tab', { name: /retrieval/ }));
+    const box = screen.getByDisplayValue('4');
+    fireEvent.change(box, { target: { value: '9' } });
+    fireEvent.blur(box);
+    fireEvent.click(screen.getByRole('radio', { name: 'MMR' }));
+    expect(screen.getByRole('radio', { name: 'MMR' }).getAttribute('aria-checked')).toBe('true');
+    await waitFor(() => expect(waiting).toHaveLength(1));
+    waiting[0].reject({ response: { data: { detail: 'busy' } } });
+    await waitFor(() => expect(waiting).toHaveLength(2));
+    expect(await screen.findByDisplayValue('4')).toBeTruthy();
+    expect(screen.getByRole('radio', { name: 'MMR' }).getAttribute('aria-checked')).toBe('true');
+    expect(waiting[1].body).toEqual({ retrieval_mode: 'mmr' });
+    waiting[1].resolve({ data: { ...config, retrieval_mode: 'mmr' } });
+    await waitFor(() => expect(screen.getByRole('radio', { name: 'MMR' }).getAttribute('aria-checked')).toBe('true'));
   });
 
   test('a changed setting shows a dot that puts it back to its default', async () => {

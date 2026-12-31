@@ -11,8 +11,8 @@ import sys
 import pytest
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-sys.path.insert(0, os.path.join(ROOT, "backend"))   # `import main` is backend/main.py ...
-sys.path.append(os.path.join(ROOT, "app"))          # ... not app/main.py
+sys.path.insert(0, os.path.join(ROOT, "backend"))
+sys.path.append(os.path.join(ROOT, "app"))
 
 
 @pytest.fixture(autouse=True)

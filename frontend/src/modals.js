@@ -2,7 +2,7 @@
 // each: `null` for none, or { name, payload } (the payload is for dialogs that show something,
 // like the document viewer showing a source).
 
-export const MODAL_NAMES = ['newChat', 'apiKey', 'library', 'agent', 'merge', 'search', 'context', 'source'];
+export const MODAL_NAMES = ['newChat', 'apiKey', 'library', 'agent', 'experiments', 'merge', 'search', 'context', 'source'];
 
 export const openModal = (name, payload = null) => {
   if (!MODAL_NAMES.includes(name)) throw new Error(`unknown dialog: ${name}`);

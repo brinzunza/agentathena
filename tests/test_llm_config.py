@@ -57,7 +57,7 @@ def test_saving_a_key_writes_env_and_makes_that_provider_active(env_file):
 def test_replacing_a_key_does_not_duplicate_it(env_file):
     config.set_api_key("sk-first", "openai")
     config.set_api_key("sk-second", "openai")
-    assert [l for l in env_lines(env_file) if l.startswith("OPENAI_API_KEY")] == ["OPENAI_API_KEY=sk-second"]
+    assert [line for line in env_lines(env_file) if line.startswith("OPENAI_API_KEY")] == ["OPENAI_API_KEY=sk-second"]
 
 
 def test_removing_the_active_key_hands_over_to_the_next_provider(env_file):

@@ -1,8 +1,8 @@
 import React, { useRef } from 'react';
 import { formatBytes } from '../uploader';
-import { PROCESSING, INTERRUPTED, isTransferring, isWorking } from '../uploadStatus';
+import { PROCESSING, INTERRUPTED, isTransferring, isWaiting, isWorking } from '../uploadStatus';
 
-function UploadQueue({ uploadQueue, unfinished = [], onResume, onCancel, onPickFiles, onDiscardUnfinished }) {
+function UploadQueue({ uploadQueue, unfinished = [], onPause, onResume, onCancel, onPickFiles, onDiscardUnfinished }) {
   const pickerRef = useRef(null);
   if (uploadQueue.length === 0 && unfinished.length === 0) return null;
 
@@ -11,15 +11,19 @@ function UploadQueue({ uploadQueue, unfinished = [], onResume, onCancel, onPickF
       {uploadQueue.length > 0 && <div className="queue-header">uploads ({uploadQueue.length})</div>}
       {uploadQueue.map((upload) => {
         const interrupted = upload.status === INTERRUPTED;
-        const transferring = isTransferring(upload.status);
+        const waiting = isWaiting(upload.status);
+        const transferring = isTransferring(upload);
         const active = isWorking(upload.status);
-        const canCancel = transferring && onCancel;
+        const name = upload.files?.join(', ') || upload.fileName || 'documents';
+        // The server says when a job is past stopping; one it was asked to stop gets there after its current step
+        const stoppable = transferring || (upload.stoppable && upload.stopping !== 'cancel');
+        const message = { pause: 'pausing after this step…', cancel: 'cancelling…' }[upload.stopping] || upload.message;
         return (
         <div key={upload.uploadId} className="upload-progress">
           <div className="progress-info">
             <span className="progress-message">
               {active && <span className="progress-live-dot" />}
-              {upload.message}
+              {message}
             </span>
             <span className="progress-percentage">{upload.progress}%</span>
           </div>
@@ -31,7 +35,7 @@ function UploadQueue({ uploadQueue, unfinished = [], onResume, onCancel, onPickF
             aria-valuemax={100}
           >
             <div
-              className={`progress-bar-fill ${active && !transferring ? 'active' : ''} ${interrupted ? 'paused' : ''}`}
+              className={`progress-bar-fill ${active && !transferring ? 'active' : ''} ${waiting ? 'paused' : ''}`}
               style={{ width: `${upload.progress}%` }}
             />
           </div>
@@ -44,6 +48,7 @@ function UploadQueue({ uploadQueue, unfinished = [], onResume, onCancel, onPickF
           )}
           {interrupted && upload.error && <div className="progress-file">{upload.error}</div>}
 
+          {!transferring && waiting && upload.files?.length > 0 && <div className="progress-file">{name}</div>}
           {!transferring && upload.currentFile && (
             <div className="progress-file">processing: {upload.currentFile}</div>
           )}
@@ -57,18 +62,20 @@ function UploadQueue({ uploadQueue, unfinished = [], onResume, onCancel, onPickF
             <div className="progress-count">{upload.processedFiles} / {upload.totalFiles} files</div>
           )}
 
-          {(interrupted || canCancel) && (
+          {stoppable && (
             <div className="upload-actions">
-              {interrupted && onResume && (
-                <button type="button" className="upload-action" onClick={() => onResume(upload.uploadId)}>
+              {waiting || upload.stopping === 'pause' ? (
+                <button type="button" className="upload-action" aria-label={`resume ${name}`} onClick={() => onResume(upload.uploadId)}>
                   resume
                 </button>
-              )}
-              {canCancel && (
-                <button type="button" className="upload-action" onClick={() => onCancel(upload.uploadId)}>
-                  cancel
+              ) : (
+                <button type="button" className="upload-action" aria-label={`pause ${name}`} onClick={() => onPause(upload.uploadId)}>
+                  pause
                 </button>
               )}
+              <button type="button" className="upload-action" aria-label={`cancel ${name}`} onClick={() => onCancel(upload.uploadId)}>
+                cancel
+              </button>
             </div>
           )}
         </div>

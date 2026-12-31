@@ -6,7 +6,6 @@ import chat_manager
 import llm_config
 import llm_errors
 from llm_errors import classify
-from fakes import ScriptedLLM, text
 
 
 class WithStatus(Exception):

@@ -19,7 +19,7 @@ import json
 import os
 import sqlite3
 import threading
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Tuple
 
 INDEX_NAME = ".search.db"
 MIN_INDEXED_TERM = 3                 # the trigram tokenizer can't look up anything shorter

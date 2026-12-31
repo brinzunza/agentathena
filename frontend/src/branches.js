@@ -1,5 +1,8 @@
 // Helpers for chat branches, kept apart from the components so they can be tested on their own.
 
+// The longest name a chat can have (MAX_CHAT_NAME_CHARS in app/chat_manager.py; a test keeps the two in step)
+export const MAX_CHAT_NAME = 80;
+
 // Orders chats as a tree: each chat followed by its branches, indented by depth.
 // A branch whose parent isn't in the list (deleted, or not loaded) is shown at the top
 // level, and a chain of parents that loops back on itself can't hang the list.

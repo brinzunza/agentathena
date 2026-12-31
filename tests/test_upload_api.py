@@ -4,7 +4,6 @@ import os
 import pytest
 from fastapi.testclient import TestClient
 
-import chat_manager
 import main
 import uploads
 
@@ -67,6 +66,17 @@ def test_a_whole_upload_in_chunks_then_processing(client, api_chat, processed):
     assert status["total_files"] == 1 and status["status"] == "converting"
     # and the session is gone
     assert client.get(f"/chats/{api_chat}/uploads/{session['upload_id']}").status_code == 404
+
+
+def test_the_status_names_the_files(client, api_chat, processed):
+    session = begin(client, api_chat, "homework.pdf")[0].json()
+    put(client, api_chat, session["upload_id"], 0, pdf())
+    job = client.post(f"/chats/{api_chat}/uploads/process", json={"upload_ids": [session["upload_id"]]}).json()["upload_id"]
+    try:
+        status = client.get(f"/documents/upload/status/{job}").json()
+        assert status["files"] == ["homework.pdf"] and status["stoppable"] is True and status["stopping"] is None
+    finally:
+        main.upload_progress.pop(job)
 
 
 def test_a_wrong_offset_is_a_409_that_says_where_to_resume_from(client, api_chat):
@@ -186,19 +196,8 @@ def test_stale_uploads_are_removed_when_listing(client, api_chat, monkeypatch):
 def test_the_server_clears_stale_uploads_on_startup(api_chat, monkeypatch):
     uploads.create_session(api_chat, "old.pdf", 100, 1)
     monkeypatch.setattr(uploads, "SESSION_TTL_SECONDS", -1)
-    main.discard_stale_uploads()
+    main.tidy_up()
     assert uploads.list_sessions(api_chat) == []
-
-
-# --- the original one-shot upload route ---
-
-def test_the_original_upload_route_no_longer_trusts_the_clients_filename(client, api_chat, processed):
-    _, files_dir = chat_manager.get_chat_paths(api_chat)
-    response = client.post(f"/chats/{api_chat}/documents/upload", files={"files": ("../../evil.pdf", pdf(50), "application/pdf")})
-    assert response.status_code == 200
-    assert os.listdir(files_dir) == ["evil.pdf"]
-    assert not os.path.exists(os.path.join(os.path.dirname(files_dir), "evil.pdf"))
-    assert client.post(f"/chats/{api_chat}/documents/upload", files={"files": ("notes.txt", b"hi", "text/plain")}).status_code == 400
 
 
 def test_starting_to_process_clears_out_old_finished_jobs(client, api_chat, processed):

@@ -1,0 +1,19 @@
+# Settings for the development tools. The app isn't a package; its dependencies are in backend/requirements.txt.
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+filterwarnings = ["ignore::DeprecationWarning"]
+
+[tool.ruff]
+line-length = 140
+target-version = "py310"
+extend-exclude = ["backend_env", "desktop", "frontend"]
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "B"]
+ignore = [
+    "B008",     # FastAPI's Query(...) and Body(...) are defaults by design
+    "B904",     # HTTPException raised while handling another error: the cause is logged, not sent
+    "B905",     # zip() of lists built side by side
+    "E731",     # a one-line helper next to its only use
+]

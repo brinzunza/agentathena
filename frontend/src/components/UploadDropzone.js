@@ -56,8 +56,14 @@ function UploadDropzone({ onFiles, disabled, compact }) {
       onDragOver={(e) => { e.preventDefault(); setDragActive(true); }}
       onDragLeave={() => setDragActive(false)}
       onDrop={handleDrop}
+      onKeyDown={(e) => {
+        if (e.key !== 'Enter' && e.key !== ' ') return;
+        e.preventDefault();
+        openPicker();
+      }}
       role="button"
       tabIndex={0}
+      aria-disabled={disabled || undefined}
     >
       <UploadCloudIcon size={22} />
       <div className="dropzone-label">drop pdf files here, or click to browse</div>

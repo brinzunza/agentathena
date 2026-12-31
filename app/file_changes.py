@@ -24,10 +24,10 @@ MAX_TOTAL_DIFF_CHARS = 150_000
 MAX_FILES = 30
 
 # Limits on reading a workspace to compare it before and after code runs
-MAX_SNAPSHOT_FILES = 300
+MAX_SNAPSHOT_FILES = 300   # files whose text is read; the rest are only watched for being touched
 MAX_SNAPSHOT_FILE_BYTES = 200_000
 MAX_SNAPSHOT_TOTAL_BYTES = 4_000_000
-MAX_WALKED = 3000          # files looked at in total, so watching a big folder stays quick
+MAX_WALKED = 20_000        # files looked at in total, so watching a big folder stays quick
 _SKIPPED_FOLDERS = {"__pycache__", "node_modules", "venv", ".venv", "env"}
 
 CREATED, MODIFIED, DELETED = "created", "modified", "deleted"
@@ -63,7 +63,7 @@ def _add_folder(found: Snapshot, folder: str, budget: list) -> None:
         names[:] = sorted(name for name in names if not name.startswith(".") and name not in _SKIPPED_FOLDERS)
         for name in sorted(files):
             walked += 1
-            if walked > MAX_WALKED or len(found) >= MAX_SNAPSHOT_FILES:
+            if walked > MAX_WALKED:
                 return
             if name.startswith((".", "_athena_")):
                 continue
@@ -75,7 +75,7 @@ def _add_file(found: Snapshot, path: str, budget: list) -> None:
         stat = os.stat(path)
     except OSError:
         return
-    text = read_text(path) if budget[0] > 0 else TOO_LARGE
+    text = read_text(path) if budget[0] > 0 and len(found) < MAX_SNAPSHOT_FILES else TOO_LARGE
     if isinstance(text, str):
         budget[0] -= stat.st_size
     found[path] = (text, (stat.st_size, stat.st_mtime_ns))
@@ -121,10 +121,6 @@ def snapshot_paths(paths: List[str]) -> Snapshot:
         elif os.path.isfile(path):
             _add_file(found, path, budget)
     return found
-
-
-def _line_count(text: str) -> int:
-    return len(text.splitlines())
 
 
 def diff_of(before: Optional[str], after: Optional[str]) -> Tuple[str, int, int]:
@@ -175,6 +171,8 @@ class FileChanges:
             was, now = before.get(path), after.get(path)
             if was and now and was[1] == now[1]:
                 continue            # not touched
+            if now is None and os.path.lexists(path):
+                continue            # still there: only past the number of files that are watched
             self.record(path, label_for(path, workspace, home), was[0] if was else None, now[0] if now else None)
 
     def summary(self) -> List[dict]:

@@ -1,131 +1,99 @@
+"""PDF to Markdown, with a model-written description in place of each image."""
+
+import logging
 import os
-import pymupdf as fitz
+from typing import Callable, Dict, Optional
+
 import ollama
+import pymupdf
+
+log = logging.getLogger(__name__)
+
+DEFAULT_VISION_MODEL = "gemma3:4b"      # OLLAMA_VISION_MODEL in .env chooses another
+CONTEXT_CHARS = 200                     # how much text either side of an image the vision model is shown
+
+_DESCRIBE = (
+    "Provide a concise, one-sentence description for the following image or icon. "
+    "If an image, the caption should describe what it shows and why it is important. "
+    "If an icon, the caption should include what it is used for, not what it looks like."
+)
 
 
-def _extract_text_from_block(block: dict) -> str:
-    """Extract text content from a PDF block structure."""
-    text = ""
-    if "lines" in block:
-        for line in block["lines"]:
-            for span in line["spans"]:
-                text += span["text"]
-            text += "\n"
-    return text
+def _block_text(block: dict) -> str:
+    """The text of a text block, one line per line."""
+    return "".join("".join(span["text"] for span in line["spans"]) + "\n" for line in block.get("lines", []))
 
 
-def pdf_to_markdown(pdf_path: str, output_dir: str = "files") -> str:
+def _describe_image(image: bytes, before: str, after: str) -> str:
+    """What an image shows, from the local vision model, given the text around it."""
+    prompt = _DESCRIBE
+    if before or after:
+        prompt += (" Choose either Before Context or After Context, but not both. "
+                   f'Before Context: "{before}" After Context: "{after}"')
+    reply = ollama.chat(model=os.getenv("OLLAMA_VISION_MODEL") or DEFAULT_VISION_MODEL,
+                        messages=[{"role": "user", "content": prompt, "images": [image]}])
+    return " ".join(reply["message"]["content"].split())
+
+
+def markdown_name(pdf_name: str) -> str:
+    """The name of the Markdown file a PDF is converted to."""
+    return os.path.splitext(os.path.basename(pdf_name))[0] + ".md"
+
+
+def pdf_to_markdown(pdf_path: str, output_dir: str = "files", checkpoint: Optional[Callable[[], None]] = None,
+                    described: Optional[Dict[int, str]] = None) -> str:
     """
-    Convert a PDF document to markdown format with AI-generated image descriptions.
+    Convert a PDF to Markdown. Images become a one-line description of what they show, when a vision model is
+    available in Ollama; otherwise just their place in the document is kept.
 
     Args:
         pdf_path: Path to the PDF file to convert
-        output_dir: Directory to write the markdown (and extracted images) to
+        output_dir: Directory to write the Markdown to
+        checkpoint: called before each page and image; it may raise to stop the conversion
+        described: the descriptions of images, by their number in the document. Those in it aren't asked for again, and
+            new ones are added, so a conversion that was stopped can go on without repeating them
 
     Returns:
-        Path to the generated markdown file
+        Path to the generated Markdown file
+
+    Raises:
+        ValueError: if the PDF is password-protected
     """
-    doc = fitz.open(pdf_path)
-    markdown_text = ""
+    parts = []
+    images = 0
+    checkpoint = checkpoint or (lambda: None)
+    described = {} if described is None else described
+    vision_works = True         # until it turns out there is no model to ask
+    with pymupdf.open(pdf_path) as doc:
+        if doc.needs_pass:
+            raise ValueError(f"{os.path.basename(pdf_path)} is password-protected")
+        for number, page in enumerate(doc, 1):
+            checkpoint()
+            parts.append(f"## Page {number}\n\n")
+            blocks = page.get_text("dict", sort=True).get("blocks", [])
+            for i, block in enumerate(blocks):
+                if block["type"] == 0:
+                    parts.append(_block_text(block) + "\n")
+                    continue
+                if block["type"] != 1:
+                    continue
+                images += 1
+                name = f"image-{images}.{block.get('ext') or 'png'}"
+                description = described.get(images, "")
+                if vision_works and not description:
+                    checkpoint()
+                    before = "".join(_block_text(b) for b in blocks[:i] if b["type"] == 0).strip()[-CONTEXT_CHARS:]
+                    after = "".join(_block_text(b) for b in blocks[i + 1:] if b["type"] == 0).strip()[:CONTEXT_CHARS]
+                    try:
+                        description = described[images] = _describe_image(block["image"], before, after)
+                    except Exception as error:
+                        # Ollama off, or without that model: every other image would fail the same way
+                        vision_works = not isinstance(error, ConnectionError) and getattr(error, "status_code", 0) != 404
+                        log.warning("couldn't describe image %d of %s: %s", images, os.path.basename(pdf_path), error)
+                parts.append(f"![{description or name}]({name})\n\n")
 
     os.makedirs(output_dir, exist_ok=True)
-
-    img_count = 0
-
-    # Process each page in the PDF document
-    for page_number in range(len(doc)):
-        page = doc.load_page(page_number)
-        markdown_text += f"## Page {page_number + 1}\n\n"
-
-        page_dict = page.get_text("dict", sort=True)
-        blocks = page_dict.get("blocks", [])
-
-        # Process each block (text or image) on the page
-        for i, block in enumerate(blocks):
-            # Handle text blocks
-            if block["type"] == 0:
-                markdown_text += _extract_text_from_block(block)
-                markdown_text += "\n"
-
-            # Handle image blocks
-            elif block["type"] == 1:
-                img_count += 1
-                print(f"\n--- Processing Image {img_count} on Page {page_number + 1} ---")
-
-                # Gather context from surrounding text blocks
-                before_text = ""
-                for j in range(i - 1, -1, -1):
-                    if blocks[j]["type"] == 0:
-                        before_text = _extract_text_from_block(blocks[j]) + before_text
-
-                after_text = ""
-                for j in range(i + 1, len(blocks)):
-                    if blocks[j]["type"] == 0:
-                        after_text += _extract_text_from_block(blocks[j])
-
-                before_context = before_text.strip()[-200:]
-                after_context = after_text.strip()[:200]
-                context = (before_context + " " + after_context).strip()
-                print(f"  [Context] Gathered {len(context)} characters: \"{context[:100]}...\"")
-
-                # Process and save the image
-                try:
-                    image_bytes = block["image"]
-                    image_ext = block["ext"]
-
-                    img_count += 1
-                    image_filename = f"{os.path.basename(pdf_path).replace('.pdf', '')}{img_count}.{image_ext}"
-                    image_path = os.path.join(output_dir, image_filename)
-
-                    print(f"  [Image] Saving image to: {image_path}")
-                    with open(image_path, "wb") as img_file:
-                        img_file.write(image_bytes)
-
-                    # Generate AI description for the image using context
-                    try:
-                        vision_prompt = (
-                            'Provide a concise, one-sentence description for the following image or icon. '
-                            'If an image, the caption should describe what it shows and why it is important. '
-                            'If an icon, the caption should include what it is used for, not what it looks like. '
-                            'Choose either Before Context or After Context, but not both. '
-                            f'Before Context: "{before_context} After Context: {after_context}"'
-                        )
-
-                        if not context.strip():
-                            vision_prompt = (
-                                'Provide a concise, one-sentence description for the following image or icon. '
-                                'If an image, the caption should describe what it shows and why it is important. '
-                                'If an icon, the caption should include what it is used for, not what it looks like.'
-                            )
-
-                        print("  [AI] Calling vision model for description...")
-                        vision_response = ollama.chat(
-                            model='gemma3:4b',
-                            messages=[{
-                                'role': 'user',
-                                'content': vision_prompt,
-                                'images': [image_path]
-                            }]
-                        )
-                        image_desc = vision_response['message']['content'].strip()
-                        print(f"  [AI] Generated description: \"{image_desc}\"")
-
-                        normalized_image_path = image_path.replace('\\', '/')
-                        markdown_text += f"![{image_desc}]({normalized_image_path})\n\n"
-                        print(f"--- Finished Processing Image {img_count} ---")
-
-                    except Exception as e:
-                        print(f"Warning: Could not process image with Ollama on page {page_number + 1}. Error: {e}")
-                        normalized_image_path = image_path.replace('\\', '/')
-                        markdown_text += f"![{os.path.basename(normalized_image_path)}]({normalized_image_path})\n\n"
-
-                except Exception as e:
-                    print(f"Warning: Could not extract an image on page {page_number + 1}. Error: {e}")
-
-    # Save the generated markdown to a file
-    output_md_path = os.path.join(output_dir, os.path.basename(pdf_path).replace(".pdf", ".md"))
-
-    with open(output_md_path, "w", encoding="utf-8") as f:
-        f.write(markdown_text)
-
-    return output_md_path
+    output_path = os.path.join(output_dir, markdown_name(pdf_path))
+    with open(output_path, "w", encoding="utf-8") as f:
+        f.write("".join(parts))
+    return output_path

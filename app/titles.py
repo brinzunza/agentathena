@@ -9,13 +9,15 @@ Titling happens after the reply is finished and off the request: it must never d
 user names the chat in the meantime, their name wins; a title is only ever written over the placeholder.
 """
 
+import logging
 import re
 import threading
 from typing import Callable, Optional
 
 import chat_manager
 
-PLACEHOLDER_NAME = "new chat"
+log = logging.getLogger(__name__)
+
 MAX_WORDS = 6
 MAX_CHARS = 48
 ANSWER_CHARS = 400          # how much of the reply the model reads to name the chat
@@ -53,10 +55,10 @@ def generate_title(question: str, answer: str, writer: Optional[Callable] = None
             import llm_prompts          # not at import: it reads the provider settings
             writer = llm_prompts.get_title_writer(**llm_prompts.chain_args(config))
         title = clean_title(writer.invoke({"question": question[:600], "answer": (answer or "")[:ANSWER_CHARS]}))
-        if title and title.lower() != PLACEHOLDER_NAME:
+        if title and title.lower() != chat_manager.UNTITLED_NAME:
             return title
     except Exception as error:
-        print(f"WARNING: couldn't ask the model for a chat title ({error}); using the question")
+        log.warning("couldn't ask the model for a chat title (%s); using the question", error)
     return heuristic_title(question)
 
 
@@ -97,7 +99,7 @@ def schedule(chat_id: str, question: str, answer: str) -> Optional[threading.Thr
         try:
             title_chat(chat_id, question, answer)
         except Exception as error:
-            print(f"WARNING: titling chat {chat_id} failed: {error}")
+            log.warning("titling chat %s failed: %s", chat_id, error)
 
     thread = threading.Thread(target=work, name="titler", daemon=True)
     thread.start()

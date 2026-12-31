@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import axios from 'axios';
 import Markdown from './Markdown';
-import { API_BASE } from '../App';
+import { API_BASE } from '../api';
 import { researchLabel } from '../researchStatus';
 
 const POLL_MS = 2000;

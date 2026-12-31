@@ -114,7 +114,8 @@ def sanitize_filename(name: str) -> str:
     stem = base[:-4].strip().lstrip(".")
     if not stem:
         raise UploadError(400, "that file has no name", "not_pdf")
-    return stem[:150] + ".pdf"
+    # File names are limited to 255 bytes, and a character can take four of them
+    return stem[:150].encode("utf-8")[:200].decode("utf-8", errors="ignore").strip() + ".pdf"
 
 
 def create_session(chat_id: str, filename: str, size: int, last_modified: int = 0) -> dict:
@@ -229,7 +230,8 @@ def finalize(chat_id: str, upload_ids: List[str], dest_dir: str) -> List[Tuple[s
     Raises:
         UploadError: 404 unknown upload, 409 not finished yet, 400 not a PDF
     """
-    ordered = sorted(set(upload_ids))
+    upload_ids = list(dict.fromkeys(upload_ids))      # asked for twice is still one file
+    ordered = sorted(upload_ids)
     locks = [_lock_for(upload_id) for upload_id in ordered]
     for lock in locks:
         lock.acquire()
@@ -253,7 +255,7 @@ def finalize(chat_id: str, upload_ids: List[str], dest_dir: str) -> List[Tuple[s
         taken, results = set(), []
         for upload_id in upload_ids:
             name = _unique_name(metas[upload_id]["filename"], taken)
-            taken.add(name)
+            taken.add(name.lower())
             final = os.path.join(dest_dir, name)
             os.replace(os.path.join(_session_dir(chat_id, upload_id), _DATA), final)
             shutil.rmtree(_session_dir(chat_id, upload_id), ignore_errors=True)
@@ -265,12 +267,15 @@ def finalize(chat_id: str, upload_ids: List[str], dest_dir: str) -> List[Tuple[s
 
 
 def _unique_name(name: str, taken: set) -> str:
-    """Two files with the same name in one batch: 'a.pdf', 'a (2).pdf'."""
-    if name not in taken:
+    """
+    Two files with the same name in one batch: 'a.pdf', 'a (2).pdf'. `taken` holds lowercase names, since on a Mac
+    or Windows disk 'A.pdf' and 'a.pdf' are the same file.
+    """
+    if name.lower() not in taken:
         return name
     stem = name[:-4]
     number = 2
-    while f"{stem} ({number}).pdf" in taken:
+    while f"{stem} ({number}).pdf".lower() in taken:
         number += 1
     return f"{stem} ({number}).pdf"
 
